@@ -23,6 +23,17 @@ impl App {
     pub(in crate::app) fn menu_check(&self, command: MenuCommand) -> Option<bool> {
         // 设置中的默认语言：当前的设置打勾。
         let target = self.overlays.context_menu.as_ref().map(|menu| &menu.target);
+        if let Some(MenuTarget::Project) = target {
+            return match command {
+                MenuCommand::OpenRecent(i) => {
+                    let cur = self.session_path();
+                    let is_cur = cur.is_some()
+                        && self.state.recent.get(i).map(std::path::PathBuf::as_path) == cur;
+                    Some(is_cur)
+                }
+                _ => None,
+            };
+        }
         if let Some(&MenuTarget::MarkdownBlock(element, _)) = target {
             return match command {
                 MenuCommand::MarkdownBlock(BlockOp::Convert(want)) => {

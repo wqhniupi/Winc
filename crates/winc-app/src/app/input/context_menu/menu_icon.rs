@@ -5,6 +5,8 @@ use super::*;
 /// 文件图标高 15 逻辑像素，描边图标的笔画也可能超过 12 逻辑像素。使用完整的方形图标位，
 /// 避免生成系统菜单图片时裁掉边缘。
 const SQUARE_ICON: (f32, f32) = (16.0, 16.0);
+/// 项目切换浮层中的彩色首字母徽章尺寸（逻辑像素）。
+const BADGE_ICON: (f32, f32) = (18.0, 18.0);
 
 /// 菜单项左边的图标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +17,8 @@ pub(crate) enum MenuIcon {
     Folders,
     /// 远端主机。
     Server,
+    /// 项目切换菜单中的彩色圆角徽章（对应最近列表第几项）。
+    ProjectBadge(usize),
     /// 标签列表的第几项：标签上的图标（文件类型图标，日志标签为 Git 图标）。
     Tab(usize),
     /// 目录菜单中的文件、语言菜单中的语言：文件类型的记号和它在深色、浅色配色下的颜色（同
@@ -32,6 +36,7 @@ impl MenuIcon {
     /// 图标位的逻辑尺寸（宽，高）。
     pub(crate) fn size(self) -> (f32, f32) {
         match self {
+            MenuIcon::ProjectBadge(_) => BADGE_ICON,
             MenuIcon::Tab(_)
             | MenuIcon::File(..)
             | MenuIcon::Stroke(_)
@@ -48,17 +53,16 @@ impl App {
     /// 语言用这种语言的文件的图标；其他命令没有图标。
     pub(in crate::app) fn menu_icon_kind(&self, command: MenuCommand) -> Option<MenuIcon> {
         match command {
-            MenuCommand::OpenRecent(i)
-            | MenuCommand::OpenRecentInNewWindow(i)
-            | MenuCommand::RemoveRecentFolder(i) => {
+            MenuCommand::OpenRecent(i) | MenuCommand::OpenRecentInNewWindow(i) => {
+                self.state.recent.get(i).map(|_| MenuIcon::ProjectBadge(i))
+            }
+            MenuCommand::RemoveRecentFolder(i) => {
                 let folder = self.state.recent.get(i)?;
                 Some(self.recent_menu_icon(folder))
             }
-            MenuCommand::OpenGroup(i) => self
-                .state
-                .recent
-                .get(i)
-                .map(|folder| self.recent_menu_icon(folder)),
+            MenuCommand::OpenGroup(i) => {
+                self.state.recent.get(i).map(|_| MenuIcon::ProjectBadge(i))
+            }
             MenuCommand::GroupFolder(..) => Some(MenuIcon::Folder),
             MenuCommand::ShowTab(i) | MenuCommand::CompareWithTab(i) => {
                 self.editor.documents.get(i).map(|_| MenuIcon::Tab(i))
@@ -116,6 +120,37 @@ impl App {
         let (w, h) = icon.size();
         let monochrome = tint.unwrap_or(self.palette.text_muted);
         match icon {
+            MenuIcon::ProjectBadge(i) => {
+                let Some(folder) = self.state.recent.get(i) else {
+                    return;
+                };
+                let title = self.recent_title(folder);
+                let color = self.state.badge_color(folder);
+                let badge = self.palette.project_badge(&title, color);
+                let rect = Rect::new(x, y, w, h);
+                frame.rect_clipped(rect, 5.0, badge.background, clip);
+                if crate::app::recent_host(folder).is_some() {
+                    icons::server(frame, (x + w / 2.0, y + h / 2.0), badge.text, clip);
+                } else if self.recent_group(folder).is_some() {
+                    let at = (
+                        (rect.x + (rect.w - 15.0) / 2.0).round(),
+                        (rect.y + (rect.h - 12.0) / 2.0).round(),
+                    );
+                    icons::folders(frame, at, badge.text, clip);
+                } else {
+                    let size = (self.fonts.initials - 0.5).max(9.0);
+                    let tw = frame.measure(cpui_render::Font::ui(size), &badge.initials);
+                    crate::view::caps_label(
+                        frame,
+                        self,
+                        size,
+                        (rect.x + (rect.w - tw) / 2.0, rect),
+                        &badge.initials,
+                        badge.text,
+                        clip,
+                    );
+                }
+            }
             MenuIcon::Server => icons::server(frame, (x + w / 2.0, y + h / 2.0), monochrome, clip),
             MenuIcon::PluginButton(index) => {
                 self.draw_plugin_button_icon(frame, index, Rect::new(x, y, w, h), clip);

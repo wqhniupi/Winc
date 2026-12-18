@@ -12,10 +12,18 @@ use crate::icons::Direction;
 
 /// 一行的高度（逻辑像素）。
 pub(super) const ROW: f32 = 24.0;
+/// 项目切换浮层中带徽章的一行高度（逻辑像素）。
+const ROW_PROJECT: f32 = 28.0;
 /// 标题下面还有一行小字时，一行的高度（逻辑像素）。
 const ROW_TALL: f32 = 40.0;
+/// 分组小标题行的高度（逻辑像素）。
+const SECTION: f32 = 22.0;
 /// 分隔线那一行的高度（逻辑像素）。
 pub(super) const SEPARATOR: f32 = 9.0;
+/// 项目徽章在菜单项中所占的列宽（逻辑像素）：18 像素徽章加 8 像素间距。
+const BADGE_COLUMN: f32 = 26.0;
+/// 行尾勾选记号预留的宽度（逻辑像素）。
+const TRAILING_CHECK_ROOM: f32 = 20.0;
 /// 图标网格单个按钮的宽高（逻辑像素）：正方形，与 [`GRID_GAP`] 一起使行距、列距相等。
 pub(super) const GRID_CELL: (f32, f32) = (30.0, 30.0);
 /// 图标网格按钮之间的行/列间距（逻辑像素）。
@@ -59,8 +67,9 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     let window = app.layout.window;
     let mut grid_tip: Option<(Rect, String)> = None;
     for l in 0..popup.levels.len() {
+        let trailing = l == 0 && popup.trailing_check;
         let lead = lead(&popup, l);
-        let (w, content) = measure(app, frame, &popup.levels[l].rows, lead);
+        let (w, content) = measure(app, frame, &popup.levels[l].rows, lead, trailing);
         let w = if l == 0 { w.max(popup.min_width) } else { w };
         // 宽高不超过窗口减去两侧的边距；窗口比两侧边距还小时为 0。
         let w = w.min(window.w - 2.0 * MARGIN).max(0.0);
@@ -138,8 +147,9 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     };
     let mut paint = |app: &mut App, frame: &mut Frame<'_>| {
         for l in 0..popup.levels.len() {
+            let trailing = l == 0 && popup.trailing_check;
             let lead = lead(&popup, l);
-            if let Some(tip) = draw_level(app, frame, &mut popup.levels[l], lead) {
+            if let Some(tip) = draw_level(app, frame, &mut popup.levels[l], lead, trailing) {
                 grid_tip = Some(tip);
             }
         }
@@ -162,7 +172,12 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
 /// 按筛选前的全部行决定：键入文字筛选时各行不左右移动。
 fn lead(popup: &PopupMenu, l: usize) -> (f32, f32) {
     let rows = popup.unfiltered(l);
-    (check_column(rows), icon_column(rows))
+    let check = if l == 0 && popup.trailing_check {
+        TEXT_INSET
+    } else {
+        check_column(rows)
+    };
+    (check, icon_column(rows))
 }
 
 /// 打勾那一列的宽度：有一行可以打勾时为 [`CHECK_COLUMN`]，否则为 [`TEXT_INSET`]，见
@@ -187,7 +202,9 @@ fn can_check(row: &PopupRow) -> bool {
         } => *checked || *checkable,
         PopupRow::Submenu { checked, .. } => *checked,
         PopupRow::Entry { .. } => true,
-        PopupRow::Separator | PopupRow::Query(_) | PopupRow::Grid(_) => false,
+        PopupRow::Separator | PopupRow::Query(_) | PopupRow::Section(_) | PopupRow::Grid(_) => {
+            false
+        }
     }
 }
 
@@ -217,6 +234,7 @@ fn measure(
     frame: &mut Frame<'_>,
     rows: &[PopupRow],
     (check, icons): (f32, f32),
+    trailing_check: bool,
 ) -> (f32, f32) {
     let size = app.fonts.ui;
     let small = app.fonts.ui_small;
@@ -230,7 +248,12 @@ fn measure(
                 w = w.max(grid_width());
                 continue;
             }
-            PopupRow::Item { label, key, .. } => {
+            PopupRow::Item {
+                label,
+                key,
+                checked,
+                ..
+            } => {
                 let title = frame.measure(Font::ui(size), &label.title);
                 let subtitle = label
                     .subtitle
@@ -241,7 +264,15 @@ fn measure(
                 } else {
                     KEY_GAP + frame.measure(Font::ui(small), key)
                 };
-                (check + row_icon_width(row), title.max(subtitle) + key)
+                let trail = if trailing_check && *checked {
+                    TRAILING_CHECK_ROOM
+                } else {
+                    0.0
+                };
+                (
+                    check + row_icon_width(row),
+                    title.max(subtitle) + key + trail,
+                )
             }
             PopupRow::Submenu { label, .. } => (
                 check + row_icon_width(row),
@@ -255,17 +286,26 @@ fn measure(
                 )
             }
             PopupRow::Query(query) => (check + icons, frame.measure(Font::ui(size), query)),
+            PopupRow::Section(title) => (check, frame.measure(Font::ui(small), title)),
         };
         w = w.max(row_lead + text + RIGHT_PAD);
     }
     (w.ceil().clamp(WIDTH.0, WIDTH.1), h)
 }
 
-/// 单行图标占用的宽度：该行自身带图标时为 [`ICON_COLUMN`]，否则为 0。
+/// 单行图标占用的宽度：项目徽章为 [`BADGE_COLUMN`]，其余带图标的项为 [`ICON_COLUMN`]，否则为 0。
 ///
 /// 无图标的行不预留图标列，文字直接从打勾列右侧开始，与图标左缘对齐（与 macOS `NSMenu` 一致）。
 fn row_icon_width(row: &PopupRow) -> f32 {
     match row {
+        PopupRow::Item {
+            icon: Some(MenuIcon::ProjectBadge(_)),
+            ..
+        }
+        | PopupRow::Submenu {
+            icon: Some(MenuIcon::ProjectBadge(_)),
+            ..
+        } => BADGE_COLUMN,
         PopupRow::Item { icon: Some(_), .. }
         | PopupRow::Submenu { icon: Some(_), .. }
         | PopupRow::Entry { .. } => ICON_COLUMN,
@@ -287,7 +327,8 @@ fn icon_column(rows: &[PopupRow]) -> f32 {
                 }
             }
             PopupRow::Entry { .. } => has_item = true,
-            PopupRow::Separator | PopupRow::Query(_) | PopupRow::Grid(_) => {}
+            PopupRow::Separator | PopupRow::Query(_) | PopupRow::Section(_) | PopupRow::Grid(_) => {
+            }
         }
     }
     if has_item { ICON_COLUMN } else { 0.0 }
@@ -297,8 +338,17 @@ fn icon_column(rows: &[PopupRow]) -> f32 {
 fn row_height(row: &PopupRow) -> f32 {
     match row {
         PopupRow::Separator => SEPARATOR,
+        PopupRow::Section(_) => SECTION,
         PopupRow::Grid(cells) => grid_height(cells),
         PopupRow::Item { label, .. } if label.subtitle.is_some() => ROW_TALL,
+        PopupRow::Item {
+            icon: Some(MenuIcon::ProjectBadge(_)),
+            ..
+        }
+        | PopupRow::Submenu {
+            icon: Some(MenuIcon::ProjectBadge(_)),
+            ..
+        } => ROW_PROJECT,
         _ => ROW,
     }
 }
@@ -309,12 +359,13 @@ fn text_line(app: &App, row: Option<(&PopupRow, &Rect)>, last: bool) -> Option<(
     let (row, rect) = row?;
     match row {
         PopupRow::Separator | PopupRow::Grid(_) => None,
+        PopupRow::Section(_) => Some((*rect, Font::ui(app.fonts.ui_small))),
         PopupRow::Item { label, .. } if last && label.subtitle.is_some() => {
             let line = Rect::new(rect.x, rect.y + ROW - 6.0, rect.w, ROW - 4.0);
             Some((line, Font::ui(app.fonts.ui_small)))
         }
         _ => Some((
-            Rect::new(rect.x, rect.y, rect.w, ROW),
+            Rect::new(rect.x, rect.y, rect.w, rect.h.min(ROW_PROJECT)),
             Font::ui(app.fonts.ui),
         )),
     }
@@ -341,6 +392,7 @@ fn draw_level(
     frame: &mut Frame<'_>,
     level: &mut PopupLevel,
     (check, icons): (f32, f32),
+    trailing_check: bool,
 ) -> Option<(Rect, String)> {
     let p = &*app.palette;
     let card = level.rect;
@@ -467,12 +519,21 @@ fn draw_level(
                 frame.rect_clipped(line, 0.0, p.separator, clip);
                 continue;
             }
+            // 分组小标题：不可选中，小号弱色文字左对齐内容列。
+            PopupRow::Section(title) => {
+                let text_x = rect.x + check;
+                ui_text_small(frame, app, text_x, *rect, title, p.text_dim, clip);
+                continue;
+            }
         };
         let hovered = level.hover == Some(i);
         if hovered {
             let band = rect.inset(ROW_INSET, 1.0);
             let fill = if danger { p.error } else { p.accent_fill };
             frame.rect_clipped(band, RADIUS_ROW, fill, clip);
+        } else if trailing_check && checked {
+            let band = rect.inset(ROW_INSET, 1.0);
+            frame.rect_clipped(band, RADIUS_ROW, p.selected_inactive, clip);
         }
         let (ink, dim, icon_tint) = if hovered {
             let (ink, dim) = band_ink(p);
@@ -484,18 +545,28 @@ fn draw_level(
         } else {
             (p.text_dim, p.text_dim, Some(p.text_dim))
         };
-        let title_row = Rect::new(rect.x, rect.y, rect.w, ROW);
-        if checked {
+        let title_h = if subtitle.is_some() { ROW } else { rect.h };
+        let title_row = Rect::new(rect.x, rect.y, rect.w, title_h);
+        if checked && !trailing_check {
             let cy = icon_center_y(app, title_row, app.fonts.ui);
             icons::check(frame, (rect.x + 13.0, cy), 9.0, ink, clip);
         }
+        let icon_w = match icon {
+            Some(MenuIcon::ProjectBadge(_)) => BADGE_COLUMN,
+            Some(_) => ICON_COLUMN,
+            None => 0.0,
+        };
         if let Some(icon) = icon {
             let (w, h) = icon.size();
             let cy = icon_center_y(app, title_row, app.fonts.ui);
-            let at = (rect.x + check + (ICON_COLUMN - 6.0 - w) / 2.0, cy - h / 2.0);
+            let at = if matches!(icon, MenuIcon::ProjectBadge(_)) {
+                (rect.x + check, cy - h / 2.0)
+            } else {
+                (rect.x + check + (ICON_COLUMN - 6.0 - w) / 2.0, cy - h / 2.0)
+            };
             app.draw_menu_icon_tinted(frame, icon, at, icon_tint, clip);
         }
-        let text_x = rect.x + check + if icon.is_some() { ICON_COLUMN } else { 0.0 };
+        let text_x = rect.x + check + icon_w;
         let right = rect.right() - RIGHT_PAD;
         let mut room = right - text_x;
         if !key.is_empty() {
@@ -507,6 +578,11 @@ fn draw_level(
             let cy = icon_center_y(app, title_row, app.fonts.ui);
             icons::chevron(frame, (right - 3.0, cy), 6.0, Direction::Right, dim, clip);
             room -= KEY_GAP / 2.0;
+        } else if checked && trailing_check {
+            let cy = icon_center_y(app, title_row, app.fonts.ui);
+            let check_color = if hovered { ink } else { p.accent };
+            icons::check(frame, (right - 5.0, cy), 9.0, check_color, clip);
+            room -= TRAILING_CHECK_ROOM;
         }
         let title = ellipsize(frame, title, app.fonts.ui, room.max(0.0));
         ui_text(frame, app, text_x, title_row, &title, ink, clip);

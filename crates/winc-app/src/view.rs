@@ -780,7 +780,7 @@ fn draw_empty_state(
 /// 仅对纯 ASCII 大写字母/数字（项目首字母 `WI`、纯数字计数徽标等）按大写字母高度居中；含小写
 /// 字母、快捷键符号（`⌘`、`⇧`、`↑`）、标点或中日韩文字时统一走 [`ui_baseline`]，按视觉中心居中，
 /// 避免带下伸部的符号或文字在键帽/徽标内偏下。
-fn caps_label(
+pub(crate) fn caps_label(
     frame: &mut Frame<'_>,
     app: &App,
     size: f32,

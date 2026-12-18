@@ -111,3 +111,43 @@ fn foreign_project_files_open_read_only() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// 项目切换胶囊浮层：采用自绘弹出卡片、行尾打勾，顶部显示分组标题，当前项目排在首位并带徽章和勾选，
+/// 其他最近项目紧随其后且带各自徽章。
+#[test]
+fn project_switcher_popup_lists_current_project_with_badge_and_trailing_check() {
+    use crate::app::{MenuIcon, PopupRow};
+
+    let first = canonical(sample_folder("switcher-first"));
+    let second = canonical(sample_folder("switcher-second"));
+    let mut app = blank_app(false);
+    app.open_folder(&first);
+    app.open_folder(&second);
+
+    app.open_project_menu();
+    let popup = app.popup().expect("project menu should use custom popup");
+    assert!(popup.trailing_check);
+
+    let rows = &popup.levels[0].rows;
+    assert!(matches!(rows.first(), Some(PopupRow::Section(_))));
+    assert!(matches!(
+        rows.get(1),
+        Some(PopupRow::Item {
+            icon: Some(MenuIcon::ProjectBadge(_)),
+            checked: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rows.get(2),
+        Some(PopupRow::Item {
+            icon: Some(MenuIcon::ProjectBadge(_)),
+            checked: false,
+            ..
+        })
+    ));
+
+    for dir in [&first, &second] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -950,13 +950,27 @@ pub fn project_menu(
     use MenuEntry::{Alternate, Item, Separator, Submenu};
 
     let listed = recent.min(winc_config::RECENT_IN_MENU);
-    let mut menu: Vec<MenuEntry> = (0..listed)
-        .filter(|&i| Some(i) != current)
+    let mut indices: Vec<usize> = (0..listed).collect();
+    if let Some(cur) = current {
+        if let Some(pos) = indices.iter().position(|&i| i == cur) {
+            indices.remove(pos);
+            indices.insert(0, cur);
+        } else if cur < recent {
+            indices.insert(0, cur);
+            indices.truncate(listed);
+        }
+    }
+    let mut menu: Vec<MenuEntry> = indices
+        .into_iter()
         .flat_map(|i| {
-            [
-                Item(MenuCommand::OpenRecent(i), true),
-                Alternate(MenuCommand::OpenRecentInNewWindow(i), true),
-            ]
+            if Some(i) == current {
+                vec![Item(MenuCommand::OpenRecent(i), true)]
+            } else {
+                vec![
+                    Item(MenuCommand::OpenRecent(i), true),
+                    Alternate(MenuCommand::OpenRecentInNewWindow(i), true),
+                ]
+            }
         })
         .collect();
     if recent > listed {

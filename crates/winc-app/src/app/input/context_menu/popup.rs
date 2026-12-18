@@ -88,13 +88,15 @@ pub(crate) enum PopupRow {
     },
     /// 筛选时第一行写出键入的文字，前面是搜索图标；不能选中。
     Query(String),
+    /// 分组小标题行（例如项目切换浮层顶部的「本机 · 3」）；不能选中。
+    Section(String),
 }
 
 impl PopupRow {
-    /// 是否可以悬停和选中；分隔线和不可用的命令返回 `false`。
+    /// 是否可以悬停和选中；分隔线、标题行和不可用的命令返回 `false`。
     pub(crate) fn selectable(&self) -> bool {
         match self {
-            PopupRow::Separator | PopupRow::Query(_) => false,
+            PopupRow::Separator | PopupRow::Query(_) | PopupRow::Section(_) => false,
             PopupRow::Item { enabled, .. } => *enabled,
             PopupRow::Grid(cells) => !cells.is_empty(),
             PopupRow::Submenu { .. } | PopupRow::Entry { .. } => true,
@@ -162,6 +164,8 @@ pub(crate) struct PopupMenu {
     /// 只在第一级各行全是命令（没有子菜单、目录项）时筛选：按名称不区分大小写地匹配，名称以
     /// 键入的文字开头的排在前面，其余保持原来的顺序。
     pub query: String,
+    /// 第一级菜单中勾选记号改画在行尾（用于项目切换浮层，使左侧徽章紧贴左缘对齐胶囊按钮）。
+    pub trailing_check: bool,
     /// 开始筛选前第一级的全部行；没有筛选时为 `None`。
     all: Option<Vec<PopupRow>>,
 }
@@ -183,6 +187,7 @@ impl PopupMenu {
             line: None,
             current: None,
             query: String::new(),
+            trailing_check: false,
             all: None,
         }
     }
@@ -567,7 +572,7 @@ impl App {
         self.overlays.context_menu.as_ref()?.popup.as_ref()
     }
 
-    fn popup_mut(&mut self) -> Option<&mut PopupMenu> {
+    pub(super) fn popup_mut(&mut self) -> Option<&mut PopupMenu> {
         self.overlays.context_menu.as_mut()?.popup.as_mut()
     }
 

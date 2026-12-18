@@ -16,8 +16,7 @@ use crate::app::animation::stage;
 use crate::app::{DropZone, Focus, LabelCause, LabelView, NameInput, TreeMotion};
 use crate::icons::Direction;
 use crate::layout::{
-    SidebarView, TREE_NAME_MIN, TreeTool, folding_tools, hscrollbar_thumb, tree_row_slot,
-    tree_tools,
+    SidebarView, TreeTool, folding_tools, hscrollbar_thumb, tree_more_button, tree_row_slot,
 };
 use crate::theme::SCROLLBAR_HIT;
 
@@ -70,31 +69,23 @@ fn draw_commit_view(app: &mut App, frame: &mut Frame<'_>) {
     }
 }
 
-/// 绘制文件视图的第二行：左边是上下文栏（项目、当前分支），右端是文件树工具栏。
+/// 绘制文件视图的第二行：左侧是胶囊式项目切换器，最右端保留紧凑的「⋯」工具按钮。
 fn draw_project_header(app: &mut App, frame: &mut Frame<'_>) {
     let header = app.layout.sidebar_header;
     let bar = ContextBar::new(app, frame);
 
-    // 侧栏变窄时先收工具栏、后截名字：为完整的项目名留出宽度（分支不占宽度：放不下时不再绘制，
-    // 状态栏里始终显示），工具栏放不下时从右向左把按钮收进「⋯」菜单；只剩「⋯」时才截短名字，
-    // 项目名截到最小宽度（`TREE_NAME_MIN`）为止，它是切换目录的入口，必须始终可点击。
+    // 顶部项目切换器采用胶囊式撑满布局：打开目录时最右端固定保留紧凑的「⋯」按钮，
+    // 其余文件树工具统一收进「⋯」菜单中，为项目切换器留出最大宽度。
     (app.hits.tree_tools, app.hits.tree_more) = if bar.opened {
-        let only_more = header.right() - 8.0 - BUTTON_SMALL - 4.0;
-        let name_right = (bar.left + bar.project_full() + 8.0)
-            .min(only_more)
-            .max(bar.left + bar.name_offset() + TREE_NAME_MIN);
-        tree_tools(header, name_right)
+        (Vec::new(), Some(tree_more_button(header)))
     } else {
         (Vec::new(), None)
     };
     app.step_tool_fold();
     let right = app
         .hits
-        .tree_tools
-        .first()
-        .map(|(button, _)| button.x)
-        .or(app.hits.tree_more.map(|more| more.x))
-        .map_or(header.right() - 8.0, |x| x - 4.0);
+        .tree_more
+        .map_or(header.right() - 8.0, |more| more.x - 4.0);
 
     draw_context_bar(app, frame, &bar, right);
     draw_tree_tools(app, frame);
@@ -124,20 +115,17 @@ pub(in crate::view) struct ContextBar {
     opened: bool,
     /// 项目按钮的左边。
     left: f32,
-    /// 项目名完整显示时的文字宽度。
-    project_w: f32,
     /// 项目未保存时项目名后的淡色标注及其宽度（见 [`App::project_unsaved`]）。
     unsaved: Option<(String, f32)>,
 }
 
 impl ContextBar {
-    /// 读出当前的项目名，并量出完整显示时的文字宽度。
+    /// 读出当前的项目名及未保存标注。
     pub(in crate::view) fn new(app: &App, frame: &mut Frame<'_>) -> Self {
         let opened = app.editor.workspace.is_some();
         let project = app
             .project_name()
             .unwrap_or_else(|| t!("workspace-sidebar-no-folder").to_owned());
-        let project_w = frame.measure(Font::ui(app.fonts.ui), &project);
         let unsaved = app.project_unsaved().then(|| {
             let tag = t!("workspace-project-unsaved").to_owned();
             let width = frame.measure(Font::ui(app.fonts.ui), &tag);
@@ -147,15 +135,8 @@ impl ContextBar {
             project,
             opened,
             left: app.layout.sidebar_header.x + 8.0,
-            project_w,
             unsaved,
         }
-    }
-
-    /// 项目名文字相对项目按钮左边的偏移：打开了目录时让出徽章（徽章一直在，名字放不下时
-    /// 截名字，不省徽章），否则留 6。
-    fn name_offset(&self) -> f32 {
-        if self.opened { BADGE_ROOM } else { 6.0 }
     }
 
     /// 「未保存」标注的宽度，含与项目名之间的间隔。
@@ -164,64 +145,80 @@ impl ContextBar {
             .as_ref()
             .map_or(0.0, |(_, width)| UNSAVED_GAP + width)
     }
-
-    /// 项目按钮完整显示时的宽度。
-    pub(in crate::view) fn project_full(&self) -> f32 {
-        self.name_offset() + self.project_w + self.unsaved_w() + 18.0
-    }
 }
 
-/// 在第二行左边绘制上下文栏（[`ContextBar`]），右边不超过 `right`；记下项目按钮的位置
-/// （`project_hit`）。
+/// 在第二行左边绘制胶囊式项目切换器（[`ContextBar`]），撑满 `bar.left` 到 `right` 的空间，
+/// 并记下项目按钮的位置（`hits.project`）。
 pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &ContextBar, right: f32) {
     let p = &*app.palette;
     let header = app.layout.sidebar_header;
     let clip = header.intersect(app.layout.sidebar);
-    let room = (right - 4.0 - bar.left).max(0.0);
-    // 留 0.5 的余量：刚好放得下时，浮点运算的误差不应该让名字被截短。
-    let fits = bar.project_full() <= room + 0.5;
-    let project_w = if fits { bar.project_full() } else { room };
-    let name_x = bar.left + bar.name_offset();
-
-    // 项目：徽章一直在；名称太长时从末尾截短，其后是下拉箭头。
-    let badge_rect = Rect::new(
-        bar.left + 6.0,
-        header.y + (header.h - 20.0) / 2.0,
-        20.0,
-        20.0,
-    );
-    let name_max = if fits {
-        f32::INFINITY
-    } else {
-        (bar.left + project_w - 18.0 - bar.unsaved_w() - name_x).max(0.0)
-    };
-    let name = truncate_end(frame, &bar.project, app.fonts.ui, name_max);
-    let name_end = name_x + frame.measure(Font::ui(app.fonts.ui), &name) + bar.unsaved_w();
+    let capsule_w = (right - bar.left).max(0.0);
+    let capsule_h = (BUTTON_SMALL + 2.0).min((header.h - 2.0).max(BUTTON_SMALL));
     let hit = Rect::new(
         bar.left,
-        header.y + (header.h - BUTTON_SMALL) / 2.0,
-        name_end + 18.0 - bar.left,
-        BUTTON_SMALL,
+        header.y + (header.h - capsule_h) / 2.0,
+        capsule_w,
+        capsule_h,
     );
     let open = app.overlays.menu_button == Some(MenuButton::Project);
-    draw_button(
-        frame,
-        p,
-        hit,
+    let hovered = app.pointer.hover == Hover::ProjectName;
+
+    // 胶囊卡片外观：复用分段控件的柔和卡片色与细边，悬停时提亮，展开时边框转为强调色。
+    let (raised, edge) = panel::segment_colors(p, p.sidebar_bg);
+    let fill = if open {
+        panel::over(raised, p.accent.alpha(p.accent.a * 0.08))
+    } else if hovered {
+        panel::over(raised, p.hover)
+    } else {
+        raised
+    };
+    let border = if open {
+        p.accent.alpha(p.accent.a * 0.55)
+    } else if hovered {
+        panel::over(edge, p.hover)
+    } else {
+        edge
+    };
+    frame.rect_clipped(hit, RADIUS_ROW, border, clip);
+    frame.rect_clipped(
+        hit.inset(0.75, 0.75),
+        (RADIUS_ROW - 0.75).max(0.0),
+        fill,
         clip,
-        app.pointer.hover == Hover::ProjectName,
-        open,
     );
+
+    let inner_clip = hit.intersect(clip);
+    // 项目徽章贴左绘制，与提交视图等处的 `BADGE_CENTER` 对齐；名称太长时从末尾截短。
+    let badge_rect = Rect::new(hit.x + 6.0, hit.y + (hit.h - 20.0) / 2.0, 20.0, 20.0);
     if bar.opened {
-        draw_badge(app, frame, badge_rect, &bar.project, clip);
+        draw_badge(app, frame, badge_rect, &bar.project, inner_clip);
     }
+    let name_x = hit.x + if bar.opened { BADGE_ROOM } else { 10.0 };
+    let arrow_x = hit.right() - 12.0;
+    let name_max = (arrow_x - 10.0 - bar.unsaved_w() - name_x).max(0.0);
+    let name = truncate_end(frame, &bar.project, app.fonts.ui, name_max);
     let color = if bar.opened { p.text } else { p.text_muted };
-    let mut x = ui_text(frame, app, name_x, header, &name, color, clip);
+    let x = ui_text(frame, app, name_x, hit, &name, color, inner_clip);
     if let Some((tag, _)) = &bar.unsaved {
-        x = ui_text(frame, app, x + UNSAVED_GAP, header, tag, p.text_muted, clip);
+        ui_text(
+            frame,
+            app,
+            x + UNSAVED_GAP,
+            hit,
+            tag,
+            p.text_muted,
+            inner_clip,
+        );
     }
-    let arrow = (x + 9.0, icon_center_y(app, header, app.fonts.ui));
-    icons::chevron(frame, arrow, 6.5, Direction::Down, p.text_muted, clip);
+    let dir = if open { Direction::Up } else { Direction::Down };
+    let arrow_color = if open || hovered {
+        p.text
+    } else {
+        p.text_muted
+    };
+    let arrow = (arrow_x, icon_center_y(app, hit, app.fonts.ui));
+    icons::chevron(frame, arrow, 6.5, dir, arrow_color, inner_clip);
     app.hits.project = hit.intersect(clip);
 }
 

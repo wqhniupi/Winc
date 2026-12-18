@@ -1296,15 +1296,11 @@ impl App {
             _ => Default::default(),
         };
         let recent = if target == MenuTarget::Project {
-            self.state
-                .recent
-                .iter()
-                .take(winc_config::RECENT_IN_MENU)
-                .cloned()
-                .collect()
+            self.state.recent.clone()
         } else {
             Vec::new()
         };
+        let is_project = target == MenuTarget::Project;
         self.overlays.context_menu = Some(ContextMenu {
             target,
             entries: entries.clone(),
@@ -1316,19 +1312,64 @@ impl App {
         self.set_hover(Hover::None);
 
         // 没有系统菜单（macOS 以外的平台，以及没有窗口的测试中），或者需要顶部横排图标网格的
-        // 块把手菜单、正在查找候选值的选项菜单：统一在窗口里自绘，由应用自己处理悬停、点击和按键。
+        // 块把手菜单、项目切换胶囊浮层、正在查找候选值的选项菜单：统一在窗口里自绘，由应用自己
+        // 处理悬停、点击和按键。
         let use_popup = !cfg!(target_os = "macos")
             || self.window.handle.is_none()
             || self.discovering()
             || matches!(
                 self.overlays.context_menu.as_ref().map(|m| &m.target),
-                Some(MenuTarget::MarkdownBlock(..))
+                Some(MenuTarget::MarkdownBlock(..) | MenuTarget::Project)
             );
         if use_popup {
-            let rows = self.popup_rows(&entries, context, &mut 0);
+            let mut rows = self.popup_rows(&entries, context, &mut 0);
+            if is_project {
+                let project_indices: Vec<usize> = rows
+                    .iter()
+                    .take_while(|row| {
+                        matches!(
+                            row,
+                            PopupRow::Item {
+                                icon: Some(MenuIcon::ProjectBadge(_)),
+                                ..
+                            } | PopupRow::Submenu {
+                                icon: Some(MenuIcon::ProjectBadge(_)),
+                                ..
+                            }
+                        )
+                    })
+                    .filter_map(|row| match row {
+                        PopupRow::Item {
+                            icon: Some(MenuIcon::ProjectBadge(i)),
+                            ..
+                        }
+                        | PopupRow::Submenu {
+                            icon: Some(MenuIcon::ProjectBadge(i)),
+                            ..
+                        } => Some(*i),
+                        _ => None,
+                    })
+                    .collect();
+                if !project_indices.is_empty() {
+                    let all_local = project_indices.iter().all(|&i| {
+                        self.state
+                            .recent
+                            .get(i)
+                            .is_none_or(|p| crate::app::recent_host(p).is_none())
+                    });
+                    let count = project_indices.len();
+                    let title = if all_local {
+                        t!("workspace-project-switcher-local", count = count)
+                    } else {
+                        t!("workspace-project-switcher-all", count = count)
+                    };
+                    rows.insert(0, PopupRow::Section(title));
+                }
+            }
             if let Some(menu) = &mut self.overlays.context_menu {
                 let mut popup = PopupMenu::new(rows, at, right_aligned);
                 popup.min_width = min_width;
+                popup.trailing_check = is_project;
                 menu.popup = Some(popup);
             }
             self.update_cursor_icon();
@@ -1389,12 +1430,21 @@ impl App {
             .collect()
     }
 
-    /// 处理对项目名的点击：在项目名下方弹出最近项目菜单。
+    /// 处理对项目切换胶囊的点击：在胶囊正下方弹出项目切换浮层，宽度与胶囊对齐。
     pub(in crate::app) fn open_project_menu(&mut self) {
         self.git_discover();
         self.git_scan_repositories();
         let hit = self.hits.project;
-        self.open_button_menu(MenuButton::Project, MenuTarget::Project, menu_below(hit));
+        self.open_button_menu(
+            MenuButton::Project,
+            MenuTarget::Project,
+            (hit.x, hit.bottom()),
+        );
+        if let Some(popup) = self.popup_mut() {
+            popup.min_width = hit.w.max(210.0);
+            popup.line = Some((hit.y, hit.bottom()));
+            popup.trailing_check = true;
+        }
     }
 
     /// 从按钮 `button` 上弹出 `target` 的菜单（在 `at` 处，见 [`App::open_context_menu`]）：系统

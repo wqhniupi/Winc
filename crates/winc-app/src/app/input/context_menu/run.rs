@@ -275,10 +275,11 @@ impl App {
                 MenuCommand::ClearRecent => self.ask_clear_recent(),
                 MenuCommand::OpenRecent(i) | MenuCommand::OpenRecentInNewWindow(i) => {
                     if let Some(path) = menu.recent.get(i) {
-                        self.open_recent_folder(
-                            path,
-                            matches!(command, MenuCommand::OpenRecentInNewWindow(_)),
-                        );
+                        let new_window = matches!(command, MenuCommand::OpenRecentInNewWindow(_));
+                        if !new_window && self.session_path() == Some(path.as_path()) {
+                            return;
+                        }
+                        self.open_recent_folder(path, new_window);
                     }
                 }
                 MenuCommand::NewWindow => self.new_window(None),

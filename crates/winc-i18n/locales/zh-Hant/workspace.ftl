@@ -577,6 +577,8 @@ workspace-recent-clear-title = 清空最近列表？
 workspace-recent-clear-detail = 僅移除最近開啟的記錄，磁碟上的檔案和目錄不會更改。
 workspace-recent-more = 更多…
 workspace-recent-remote = { $name }（{ $host }）
+workspace-project-switcher-local = 本機 · { $count }
+workspace-project-switcher-all = 專案 · { $count }
 
 workspace-picker-snippets = { $count } 個程式碼片段
 workspace-picker-snippets-placeholder = 搜尋程式碼片段

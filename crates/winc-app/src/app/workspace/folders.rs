@@ -297,10 +297,15 @@ impl App {
     /// 没有项目文件的目录组展开为子菜单，最近目录后提供移除和清空。当前项目可重命名，
     /// 并按类型提供添加目录、保存和关闭操作。
     pub(in crate::app) fn add_folder_entries(&self, menu: &mut Vec<MenuEntry>) {
+        let current_root = self.session_path();
         let mut remove: Vec<_> = menu
             .iter()
             .filter_map(|item| match item {
-                MenuEntry::Item(MenuCommand::OpenRecent(i), _) => {
+                MenuEntry::Item(MenuCommand::OpenRecent(i), _)
+                    if current_root.is_none_or(|cur| {
+                        self.state.recent.get(*i).map(PathBuf::as_path) != Some(cur)
+                    }) =>
+                {
                     Some(MenuEntry::Item(MenuCommand::RemoveRecentFolder(*i), true))
                 }
                 _ => None,
@@ -329,6 +334,12 @@ impl App {
                 at += 1;
                 continue;
             };
+            if current_root
+                .is_some_and(|cur| self.state.recent.get(i).map(PathBuf::as_path) == Some(cur))
+            {
+                at += 1;
+                continue;
+            }
             let folders = self.group_folders(i);
             // 项目文件不展开子菜单。
             if folders.len() > 1 && !super::project::is_project(&folders[0]) {
