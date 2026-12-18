@@ -92,7 +92,10 @@ pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
     use crate::app::animation::TipPlace;
     use crate::app::git::log::LogTarget;
     let place = match app.pointer.hover {
-        Hover::RulerChange(_) | Hover::MarkdownInsert(..) => TipPlace::Beside,
+        Hover::RulerChange(_)
+        | Hover::MarkdownInsert(..)
+        | Hover::ProjectRail(_)
+        | Hover::ProjectRailAdd => TipPlace::Beside,
         // 列表的一行：提示从开始悬停时鼠标的位置开始。
         Hover::Log(
             LogTarget::Row(_)
@@ -215,6 +218,15 @@ fn button_tip(app: &App) -> Option<(Rect, String)> {
         Hover::TreeMore => (
             app.hits.tree_more?,
             t!("workspace-tip-more-actions").to_owned(),
+        ),
+        Hover::ProjectRail(i) => {
+            let rect = app.hits.project_rail.iter().find(|(_, idx)| *idx == i)?.0;
+            let folder = app.state.recent.get(i)?;
+            (rect, app.recent_title(folder))
+        }
+        Hover::ProjectRailAdd => (
+            app.hits.project_rail_add?,
+            crate::layout::with_key(t!("cmd-open-folder"), Some(Action::OpenFolder)),
         ),
         Hover::SidebarButton => (
             app.layout.sidebar_button,

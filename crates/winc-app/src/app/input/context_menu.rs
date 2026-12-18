@@ -310,6 +310,7 @@ pub enum MenuCommand {
     /// 打开运行配置文件。
     RunEdit,
     /// 项目名菜单：最近列表中的目录，参数为列表下标（从 0 起）。
+    #[allow(dead_code)]
     OpenRecent(usize),
     /// 移除菜单弹出时该位置显示的目录。
     RemoveRecentFolder(usize),
@@ -318,6 +319,7 @@ pub enum MenuCommand {
     /// 项目名菜单：最近列表未列全时的「更多…」，在「打开最近的项目」面板中查找其余各项。
     MoreRecent,
     /// 项目名菜单（按住 `⌥`）：在新窗口中打开最近列表中的目录。
+    #[allow(dead_code)]
     OpenRecentInNewWindow(usize),
     /// 项目菜单：新建窗口。
     NewWindow,

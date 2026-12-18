@@ -117,6 +117,10 @@ pub struct Hits {
     pub(crate) conflict_card: Option<(Rect, Vec<(Rect, ConflictAction)>)>,
     /// 侧栏标题行项目名的可点击区域，绘制时填入。
     pub(crate) project: Rect,
+    /// 左侧极窄项目图标条上的项目按钮（矩形，对应 `state.recent` 下标），绘制时填入。
+    pub(crate) project_rail: Vec<(Rect, usize)>,
+    /// 左侧极窄项目图标条底部的「打开目录」`+` 按钮区域，绘制时填入。
+    pub(crate) project_rail_add: Option<Rect>,
     /// 差异标签中的可点击区域（标题栏按钮、折叠的行），绘制时更新。
     pub(crate) diff: Vec<(Rect, DiffTarget)>,
     /// 状态栏右侧各可点击项的区域。
@@ -261,6 +265,8 @@ impl Hits {
             search_open_folder,
             conflict_card,
             project,
+            project_rail,
+            project_rail_add,
             diff,
             status,
             plugin_status,
@@ -341,6 +347,8 @@ impl Hits {
         *search_open_folder = None;
         *conflict_card = None;
         *project = Rect::default();
+        project_rail.clear();
+        *project_rail_add = None;
         diff.clear();
         status.clear();
         plugin_status.clear();

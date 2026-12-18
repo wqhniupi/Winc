@@ -1300,7 +1300,6 @@ impl App {
         } else {
             Vec::new()
         };
-        let is_project = target == MenuTarget::Project;
         self.overlays.context_menu = Some(ContextMenu {
             target,
             entries: entries.clone(),
@@ -1322,54 +1321,10 @@ impl App {
                 Some(MenuTarget::MarkdownBlock(..) | MenuTarget::Project)
             );
         if use_popup {
-            let mut rows = self.popup_rows(&entries, context, &mut 0);
-            if is_project {
-                let project_indices: Vec<usize> = rows
-                    .iter()
-                    .take_while(|row| {
-                        matches!(
-                            row,
-                            PopupRow::Item {
-                                icon: Some(MenuIcon::ProjectBadge(_)),
-                                ..
-                            } | PopupRow::Submenu {
-                                icon: Some(MenuIcon::ProjectBadge(_)),
-                                ..
-                            }
-                        )
-                    })
-                    .filter_map(|row| match row {
-                        PopupRow::Item {
-                            icon: Some(MenuIcon::ProjectBadge(i)),
-                            ..
-                        }
-                        | PopupRow::Submenu {
-                            icon: Some(MenuIcon::ProjectBadge(i)),
-                            ..
-                        } => Some(*i),
-                        _ => None,
-                    })
-                    .collect();
-                if !project_indices.is_empty() {
-                    let all_local = project_indices.iter().all(|&i| {
-                        self.state
-                            .recent
-                            .get(i)
-                            .is_none_or(|p| crate::app::recent_host(p).is_none())
-                    });
-                    let count = project_indices.len();
-                    let title = if all_local {
-                        t!("workspace-project-switcher-local", count = count)
-                    } else {
-                        t!("workspace-project-switcher-all", count = count)
-                    };
-                    rows.insert(0, PopupRow::Section(title));
-                }
-            }
+            let rows = self.popup_rows(&entries, context, &mut 0);
             if let Some(menu) = &mut self.overlays.context_menu {
                 let mut popup = PopupMenu::new(rows, at, right_aligned);
                 popup.min_width = min_width;
-                popup.trailing_check = is_project;
                 menu.popup = Some(popup);
             }
             self.update_cursor_icon();
@@ -1430,7 +1385,8 @@ impl App {
             .collect()
     }
 
-    /// 处理对项目切换胶囊的点击：在胶囊正下方弹出项目切换浮层，宽度与胶囊对齐。
+    /// 在给定锚点下方弹出项目管理浮层（测试入口）。
+    #[cfg(test)]
     pub(in crate::app) fn open_project_menu(&mut self) {
         self.git_discover();
         self.git_scan_repositories();
@@ -1441,9 +1397,19 @@ impl App {
             (hit.x, hit.bottom()),
         );
         if let Some(popup) = self.popup_mut() {
-            popup.min_width = hit.w.max(210.0);
-            popup.line = Some((hit.y, hit.bottom()));
-            popup.trailing_check = true;
+            popup.min_width = hit.w.max(196.0);
+            popup.line = Some((hit.y - 4.0, hit.bottom() + 4.0));
+        }
+    }
+
+    /// 处理对左侧当前项目图标的点击：在图标正右侧弹出纯净的项目管理浮层，不遮挡下方其他项目图标。
+    pub(in crate::app) fn open_project_menu_at(&mut self, anchor: Rect) {
+        self.git_discover();
+        self.git_scan_repositories();
+        let at = (anchor.right() + 6.0, anchor.y);
+        self.open_button_menu(MenuButton::Project, MenuTarget::Project, at);
+        if let Some(popup) = self.popup_mut() {
+            popup.min_width = 196.0;
         }
     }
 

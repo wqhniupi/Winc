@@ -112,10 +112,9 @@ fn foreign_project_files_open_read_only() {
     }
 }
 
-/// 项目切换胶囊浮层：采用自绘弹出卡片、行尾打勾，顶部显示分组标题，当前项目排在首位并带徽章和勾选，
-/// 其他最近项目紧随其后且带各自徽章。
+/// 项目管理浮层：左侧图标条已承担项目切换，此处不再重复列出最近项目，只保留纯净的项目管理操作。
 #[test]
-fn project_switcher_popup_lists_current_project_with_badge_and_trailing_check() {
+fn project_switcher_popup_lists_only_project_actions_without_duplicate_recents() {
     use crate::app::{MenuIcon, PopupRow};
 
     let first = canonical(sample_folder("switcher-first"));
@@ -126,28 +125,68 @@ fn project_switcher_popup_lists_current_project_with_badge_and_trailing_check() 
 
     app.open_project_menu();
     let popup = app.popup().expect("project menu should use custom popup");
-    assert!(popup.trailing_check);
-
     let rows = &popup.levels[0].rows;
-    assert!(matches!(rows.first(), Some(PopupRow::Section(_))));
-    assert!(matches!(
-        rows.get(1),
-        Some(PopupRow::Item {
-            icon: Some(MenuIcon::ProjectBadge(_)),
-            checked: true,
-            ..
-        })
-    ));
-    assert!(matches!(
-        rows.get(2),
-        Some(PopupRow::Item {
-            icon: Some(MenuIcon::ProjectBadge(_)),
-            checked: false,
-            ..
-        })
-    ));
+    assert!(!rows.iter().any(|row| matches!(row, PopupRow::Section(_))));
+    assert!(!rows.iter().any(|row| {
+        matches!(
+            row,
+            PopupRow::Item {
+                icon: Some(MenuIcon::ProjectBadge(_)),
+                ..
+            }
+        )
+    }));
+
+    let commands = project_menu(&mut app);
+    assert!(commands.contains(&MenuCommand::NewWindow));
+    assert!(commands.contains(&MenuCommand::OpenFolder));
+    assert!(commands.contains(&MenuCommand::RenameGroup));
+    assert!(commands.contains(&MenuCommand::CloseFolder));
+    assert!(
+        !commands
+            .iter()
+            .any(|cmd| matches!(cmd, MenuCommand::OpenRecent(_)))
+    );
 
     for dir in [&first, &second] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 左侧项目图标条：单击另一项直接切换且顺序不跳动，单击当前激活图标直接弹出纯净的项目管理菜单。
+#[test]
+fn project_rail_switches_on_single_click_and_opens_menu_for_active() {
+    let alpha = canonical(sample_folder("rail-alpha"));
+    let beta = canonical(sample_folder("rail-beta"));
+    let mut app = blank_app(false);
+    app.open_folder(&alpha);
+    app.open_folder(&beta);
+
+    let before: Vec<PathBuf> = app
+        .project_rail_indices()
+        .into_iter()
+        .map(|i| app.state.recent[i].clone())
+        .collect();
+    assert_eq!(before, vec![alpha.clone(), beta.clone()]);
+
+    let alpha_index = app.state.recent.iter().position(|p| p == &alpha).unwrap();
+    app.click_project_rail(alpha_index);
+    assert_eq!(app.editor.root(), Some(alpha.as_path()));
+    assert!(app.popup().is_none());
+
+    // 再次点击当前激活的项目图标：直接弹出项目管理浮层。
+    let active_index = app.state.recent.iter().position(|p| p == &alpha).unwrap();
+    app.click_project_rail(active_index);
+    assert!(app.popup().is_some());
+
+    let after: Vec<PathBuf> = app
+        .project_rail_indices()
+        .into_iter()
+        .map(|i| app.state.recent[i].clone())
+        .collect();
+    assert_eq!(after, before);
+
+    for dir in [&alpha, &beta] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }

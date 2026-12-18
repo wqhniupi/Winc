@@ -37,7 +37,9 @@ pub struct Layout {
     /// 宽度不随展开比例变化：未完全展开时左侧伸到窗口外，
     /// 隐藏时整个位于窗口外（`right()` 不大于 0）。
     pub sidebar: Rect,
-    /// 侧栏第二行：左边项目和分支，右端当前视图的工具。
+    /// 侧栏左端的极窄项目图标条（位于顶栏之下，宽度固定为 [`PROJECT_RAIL`]）。
+    pub project_rail: Rect,
+    /// 侧栏第二行：位于项目图标条右侧，左边当前项目名，右端当前视图的工具。
     pub sidebar_header: Rect,
     /// 侧栏中的文件树区域，位于项目名所在行之下；文件视图里不含底部的大纲。
     pub tree: Rect,
@@ -158,11 +160,20 @@ impl Layout {
             full_w - m - ISLAND_GAP / 2.0,
             (body_h - m).max(0.0),
         );
-        let sidebar_header = Rect::new(sidebar.x, TOP_BAR_END, sidebar.w, SIDEBAR_HEADER);
-        let tree = Rect::new(
+        let rail_w = PROJECT_RAIL.min(sidebar.w);
+        let project_rail = Rect::new(
             sidebar.x,
+            TOP_BAR_END,
+            rail_w,
+            (body_h - TOP_BAR_END).max(0.0),
+        );
+        let content_x = project_rail.right();
+        let content_w = (sidebar.right() - content_x).max(0.0);
+        let sidebar_header = Rect::new(content_x, TOP_BAR_END, content_w, SIDEBAR_HEADER);
+        let tree = Rect::new(
+            content_x,
             sidebar_header.bottom(),
-            sidebar.w,
+            content_w,
             (body_h - sidebar_header.bottom()).max(0.0),
         );
         // 侧栏动画进行中（`shown` 小于 1）不显示分隔条，因此不能拖动；显示时宽 6 像素
@@ -218,6 +229,7 @@ impl Layout {
         Layout {
             window,
             sidebar,
+            project_rail,
             sidebar_header,
             tree,
             outline: Rect::default(),
@@ -252,6 +264,17 @@ impl Layout {
             git_panel: Rect::default(),
             git_divider: Rect::default(),
         }
+    }
+
+    /// 返回侧栏中顶栏以下、项目图标条右侧的内容区域（供文件树、搜索、提交视图使用）。
+    pub fn sidebar_content(&self) -> Rect {
+        let left = self.project_rail.right();
+        Rect::new(
+            left,
+            TOP_BAR_END,
+            (self.sidebar.right() - left).max(0.0),
+            (self.sidebar.bottom() - TOP_BAR_END).max(0.0),
+        )
     }
 
     /// 在前台窗格的编辑区上沿留出插件工具栏，保持编辑区下沿不变。

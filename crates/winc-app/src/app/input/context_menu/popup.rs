@@ -89,6 +89,7 @@ pub(crate) enum PopupRow {
     /// 筛选时第一行写出键入的文字，前面是搜索图标；不能选中。
     Query(String),
     /// 分组小标题行（例如项目切换浮层顶部的「本机 · 3」）；不能选中。
+    #[allow(dead_code)]
     Section(String),
 }
 

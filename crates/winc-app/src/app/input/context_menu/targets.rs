@@ -19,6 +19,10 @@ impl App {
             if self.blocks_context_menu(x, y) {
                 return self.snippet_context_target(x, y);
             }
+            if let Some(i) = hit(&self.hits.project_rail, x, y) {
+                let path = self.state.recent.get(i)?;
+                return Some(MenuTarget::Recent(path.clone(), true));
+            }
             match hit(&self.hits.start, x, y)? {
                 StartAction::Recent(i) | StartAction::Forget(i) => {
                     Recent::Folder(self.state.recent.get(i)?)

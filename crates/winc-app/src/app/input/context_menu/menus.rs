@@ -932,51 +932,22 @@ pub fn diff_menu(right: bool, on_hunk: bool, blame: bool) -> Vec<MenuEntry> {
     menu
 }
 
-/// 返回项目名菜单的菜单项：最近的目录（不含当前目录；按住 `⌥` 时是「在新窗口中打开」），未列全
-/// 时末尾是「更多…」，之后是「新建窗口」「打开目录…」「关闭目录」；有 WSL 发行版时另有「打开
-/// WSL 目录」子菜单。
-///
-/// `recent`、`current` 为最近列表的长度和当前目录的位置，`opened` 表示是否已打开目录。`hosts` 为
-/// `ssh` 配置中的主机数，远程模块关闭时为 `None`；有主机时「连接到 SSH 主机」是按主机列出的子
-/// 菜单。`connected` 为真时「关闭目录」之前有「断开 SSH 连接」。
+/// 返回项目管理菜单的菜单项：最近项目已在左侧项目图标条中一键切换，此处不再重复列出；
+/// 超出图标条显示上限时提供「更多…」，随后依次为「新建窗口」「打开目录…」「关闭目录」等管理操作。
 pub fn project_menu(
     recent: usize,
-    current: Option<usize>,
+    _current: Option<usize>,
     opened: bool,
     distros: usize,
     hosts: Option<usize>,
     connected: bool,
 ) -> Vec<MenuEntry> {
-    use MenuEntry::{Alternate, Item, Separator, Submenu};
+    use MenuEntry::{Item, Separator, Submenu};
 
     let listed = recent.min(winc_config::RECENT_IN_MENU);
-    let mut indices: Vec<usize> = (0..listed).collect();
-    if let Some(cur) = current {
-        if let Some(pos) = indices.iter().position(|&i| i == cur) {
-            indices.remove(pos);
-            indices.insert(0, cur);
-        } else if cur < recent {
-            indices.insert(0, cur);
-            indices.truncate(listed);
-        }
-    }
-    let mut menu: Vec<MenuEntry> = indices
-        .into_iter()
-        .flat_map(|i| {
-            if Some(i) == current {
-                vec![Item(MenuCommand::OpenRecent(i), true)]
-            } else {
-                vec![
-                    Item(MenuCommand::OpenRecent(i), true),
-                    Alternate(MenuCommand::OpenRecentInNewWindow(i), true),
-                ]
-            }
-        })
-        .collect();
+    let mut menu: Vec<MenuEntry> = Vec::new();
     if recent > listed {
         menu.push(Item(MenuCommand::MoreRecent, true));
-    }
-    if !menu.is_empty() {
         menu.push(Separator);
     }
     menu.push(Item(MenuCommand::NewWindow, true));

@@ -737,13 +737,15 @@ pub const SIDEBAR_FIRST: f32 = SIDEBAR_GAP - (SIDEBAR_HEADER - BUTTON_SMALL) / 2
 ///
 /// 文件树紧接在第二行下方，间距也是该值。
 pub const SIDEBAR_LIST_GAP: f32 = SIDEBAR_GAP / 2.0;
+/// 侧栏最左端极窄项目图标条的宽度（逻辑像素）。
+pub const PROJECT_RAIL: f32 = 44.0;
 /// 侧栏的默认宽度。
-pub const DEFAULT_PANEL_WIDTH: f32 = 300.0;
+pub const DEFAULT_PANEL_WIDTH: f32 = 336.0;
 /// 侧栏的基础最小宽度（逻辑像素）。
 ///
 /// 顶栏左端没有窗口按钮（如 Windows 与按钮在右侧的 Linux）时取此值；macOS 顶栏左端有红绿灯
 /// 或应用在顶栏左端绘制窗口按钮时，由 [`crate::layout::min_panel_width`] 按实际控件宽度另行加宽。
-pub const MIN_PANEL_WIDTH: f32 = 170.0;
+pub const MIN_PANEL_WIDTH: f32 = 214.0;
 /// 专注模式中光标所在段落以外的内容的不透明度：文字仍能看清，又明显淡于正在写的段落。
 pub const FOCUS_DIM: f32 = 0.35;
 /// 文件树一行的高度。

@@ -318,6 +318,8 @@ impl App {
             Target::Splitter => Hover::Splitter,
             Target::TreeTool(tool) => Hover::TreeTool(tool),
             Target::ProjectName => Hover::ProjectName,
+            Target::ProjectRail(i) => Hover::ProjectRail(i),
+            Target::ProjectRailAdd => Hover::ProjectRailAdd,
             Target::SidebarButton => Hover::SidebarButton,
             Target::NewTab => Hover::NewTab,
             Target::TabList => Hover::TabList,
@@ -616,6 +618,16 @@ impl App {
         }
         if let Some(tool) = hit(&self.hits.tree_tools, x, y) {
             return Target::TreeTool(tool);
+        }
+        if let Some(i) = hit(&self.hits.project_rail, x, y) {
+            return Target::ProjectRail(i);
+        }
+        if self
+            .hits
+            .project_rail_add
+            .is_some_and(|rect| rect.contains(x, y))
+        {
+            return Target::ProjectRailAdd;
         }
         if self.hits.project.contains(x, y) {
             return Target::ProjectName;
@@ -1223,6 +1235,10 @@ pub(super) enum Target {
     Splitter,
     TreeTool(crate::layout::TreeTool),
     ProjectName,
+    /// 左侧极窄项目图标条上的项目按钮（`state.recent` 下标）。
+    ProjectRail(usize),
+    /// 左侧极窄项目图标条底部的「打开目录」按钮。
+    ProjectRailAdd,
     SidebarButton,
     NewTab,
     /// 标签栏无法容纳全部标签时显示在最右端的「⌄」。

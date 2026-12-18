@@ -25,6 +25,10 @@ pub enum Hover {
     /// 选择面板里的一个按钮。
     PickerPart(PickerPart),
     ProjectName,
+    /// 左侧项目图标条上的第几项（对应 `state.recent` 下标）。
+    ProjectRail(usize),
+    /// 左侧项目图标条底部的「打开目录」按钮。
+    ProjectRailAdd,
     SidebarButton,
     NewTab,
     /// 标签栏无法容纳全部标签时显示在最右端的「⌄」，用于列出全部标签。
@@ -346,6 +350,8 @@ impl Hover {
                         | git::merge::MergeTarget::Next
                         | git::merge::MergeTarget::BlameCell(..)
                 )
+                | Hover::ProjectRail(_)
+                | Hover::ProjectRailAdd
                 | Hover::LatexStatus
                 | Hover::LatexProblem(_)
                 | Hover::LspDiagnostic(_)

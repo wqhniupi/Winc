@@ -558,7 +558,9 @@ impl App {
             }
             Target::TreeTool(tool) => self.run_tree_tool(tool),
             Target::TreeMore => self.open_tree_tools_menu(),
-            Target::ProjectName => self.open_project_menu(),
+            Target::ProjectName => {}
+            Target::ProjectRail(i) => self.click_project_rail(i),
+            Target::ProjectRailAdd => self.choose_folder_to_open(),
             Target::SidebarButton => self.toggle_sidebar(),
             Target::NewTab => self.press_new_tab(),
             Target::TabList => self.open_tab_list_menu(),

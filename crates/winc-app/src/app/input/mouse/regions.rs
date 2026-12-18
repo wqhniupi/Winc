@@ -24,6 +24,19 @@ impl App {
         if self.hits.project.contains(x, y) {
             return Some(Hover::ProjectName);
         }
+        if let Some(i) = hit(&self.hits.project_rail, x, y) {
+            return Some(Hover::ProjectRail(i));
+        }
+        if self
+            .hits
+            .project_rail_add
+            .is_some_and(|rect| rect.contains(x, y))
+        {
+            return Some(Hover::ProjectRailAdd);
+        }
+        if self.layout.project_rail.contains(x, y) {
+            return Some(Hover::None);
+        }
 
         // 文件视图底部的大纲：按绘制时记下的位置找；分隔条由 `Target::Splitter` 处理。
         if self.layout.outline.contains(x, y) {
@@ -508,8 +521,19 @@ impl App {
 
             return true;
         }
-        if self.hits.project.contains(x, y) {
-            self.open_project_menu();
+        if let Some(i) = hit(&self.hits.project_rail, x, y) {
+            self.click_project_rail(i);
+            return true;
+        }
+        if self
+            .hits
+            .project_rail_add
+            .is_some_and(|rect| rect.contains(x, y))
+        {
+            self.choose_folder_to_open();
+            return true;
+        }
+        if self.layout.project_rail.contains(x, y) {
             return true;
         }
 

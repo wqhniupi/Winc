@@ -298,35 +298,21 @@ impl App {
     /// 并按类型提供添加目录、保存和关闭操作。
     pub(in crate::app) fn add_folder_entries(&self, menu: &mut Vec<MenuEntry>) {
         let current_root = self.session_path();
-        let mut remove: Vec<_> = menu
-            .iter()
-            .filter_map(|item| match item {
-                MenuEntry::Item(MenuCommand::OpenRecent(i), _)
-                    if current_root.is_none_or(|cur| {
-                        self.state.recent.get(*i).map(PathBuf::as_path) != Some(cur)
-                    }) =>
-                {
-                    Some(MenuEntry::Item(MenuCommand::RemoveRecentFolder(*i), true))
-                }
-                _ => None,
+        let listed = self.state.recent.len().min(winc_config::RECENT_IN_MENU);
+        let mut remove: Vec<_> = (0..listed)
+            .filter(|&i| {
+                current_root
+                    .is_none_or(|cur| self.state.recent.get(i).map(PathBuf::as_path) != Some(cur))
             })
+            .map(|i| MenuEntry::Item(MenuCommand::RemoveRecentFolder(i), true))
             .collect();
         if !self.state.recent.is_empty() || !self.state.recent_files.is_empty() {
-            let end = menu
-                .iter()
-                .position(|item| *item == MenuEntry::Separator)
-                .unwrap_or(0);
             if !remove.is_empty() {
                 remove.push(MenuEntry::Separator);
             }
             remove.push(MenuEntry::Item(MenuCommand::ClearRecent, true));
-            menu.insert(
-                end,
-                MenuEntry::Submenu(t!("menu-remove-from-recent").to_owned(), remove),
-            );
-            if end == 0 {
-                menu.insert(1, MenuEntry::Separator);
-            }
+            let submenu = MenuEntry::Submenu(t!("menu-remove-from-recent").to_owned(), remove);
+            menu.splice(0..0, [submenu, MenuEntry::Separator]);
         }
         let mut at = 0;
         while at < menu.len() {
@@ -409,6 +395,56 @@ impl App {
         }
         group.insert(0, MenuEntry::Separator);
         menu.splice(close..close, group);
+    }
+
+    /// 响应左侧极窄项目图标条上的单击：
+    /// - 点击当前激活的项目图标：在其右侧弹出纯净的项目管理菜单；
+    /// - 点击其他项目图标：一键切换到对应项目（按住 `⌥` 在新窗口打开）。
+    pub(in crate::app) fn click_project_rail(&mut self, index: usize) {
+        let Some(path) = self.state.recent.get(index).cloned() else {
+            return;
+        };
+        let new_window = self.pointer.modifiers.alt_key();
+        if !new_window && self.session_path() == Some(path.as_path()) {
+            let anchor = self
+                .hits
+                .project_rail
+                .iter()
+                .find(|(_, idx)| *idx == index)
+                .map(|(rect, _)| *rect)
+                .unwrap_or(self.hits.project);
+            self.open_project_menu_at(anchor);
+            return;
+        }
+        self.open_recent_folder(&path, new_window);
+    }
+
+    /// 返回左侧项目图标条中要展示的项目下标（对应 `state.recent`），按置顶优先、名称与路径
+    /// 稳定排序，避免切换项目时图标跳动；并保证当前打开的项目始终包含在列表中。
+    pub(crate) fn project_rail_indices(&self) -> Vec<usize> {
+        let limit = winc_config::RECENT_IN_MENU;
+        let current = self
+            .session_path()
+            .and_then(|root| self.state.recent.iter().position(|p| p == root));
+        let mut indices: Vec<usize> = (0..self.state.recent.len().min(limit)).collect();
+        if let Some(cur) = current
+            && !indices.contains(&cur)
+        {
+            if indices.len() >= limit {
+                indices.pop();
+            }
+            indices.push(cur);
+        }
+        indices.sort_by(|&a, &b| {
+            let pa = &self.state.recent[a];
+            let pb = &self.state.recent[b];
+            let pin_a = !self.state.recent_pinned(pa);
+            let pin_b = !self.state.recent_pinned(pb);
+            let name_a = self.recent_title(pa).to_lowercase();
+            let name_b = self.recent_title(pb).to_lowercase();
+            (pin_a, name_a, pa).cmp(&(pin_b, name_b, pb))
+        });
+        indices
     }
 
     /// 返回最近列表第 `i` 项这一组的各个目录：打开的目录在前，其后是上次附加的目录；该项不存在
