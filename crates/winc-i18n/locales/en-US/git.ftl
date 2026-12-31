@@ -1066,3 +1066,6 @@ git-combined-next = Next Change
 git-combined-collapse-files = Collapse All Files
 git-combined-expand-files = Expand All Files
 git-generate-prompt-failed = Cannot access the commit message prompt: { $error }
+git-commit-filter-placeholder = Filter changed files…
+git-commit-filter-empty = No matching changed files
+git-tip-filter = Filter Changed Files

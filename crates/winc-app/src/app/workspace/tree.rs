@@ -196,6 +196,7 @@ impl App {
                 | Focus::GlobalExclude
                 | Focus::Results
                 | Focus::CommitMessage
+                | Focus::CommitFilter
                 | Focus::CommitList
         )
     }

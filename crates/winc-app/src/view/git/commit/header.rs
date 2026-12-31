@@ -72,7 +72,12 @@ pub(super) fn context_widths(app: &App, frame: &mut Frame<'_>, row: Rect) -> (f3
         return (0.0, sync);
     }
     let size = app.fonts.ui_small;
-    let right = row.right() - if sync > 0.0 { sync + BUTTON_GAP } else { 0.0 };
+    let filter_w = if app.commit_filter_available() {
+        BUTTON_SMALL + BUTTON_GAP
+    } else {
+        0.0
+    };
+    let right = row.right() - if sync > 0.0 { sync + BUTTON_GAP } else { 0.0 } - filter_w;
     let head = frame.measure(Font::ui(size), &head_label(app));
     let branch = LOCATION_LEAD.1 + head + CONTEXT_PICK_TAIL;
     let button = |text: f32| LOCATION_PICK_LEAD.1 + text + CONTEXT_PICK_PAD;
@@ -177,6 +182,9 @@ pub(super) fn draw_branch_row(
     let mut right = row.right();
     if sync_shown(app) {
         right = draw_sync(app, frame, row, sync, clip, hits) - BUTTON_GAP;
+    }
+    if app.commit_filter_available() {
+        right = draw_filter_toggle(app, frame, row, right, clip, hits) - BUTTON_GAP;
     }
     let head = head_label(app);
     let names = vec![(head.as_str(), p.text)];
@@ -337,6 +345,34 @@ pub(super) fn draw_sync(
         icons::check(frame, icon, 11.0, p.git_added.alpha(check), clip);
     }
     hits.push((button, CommitTarget::Sync));
+    button.x
+}
+
+/// 在同步控件左侧绘制放大镜按钮（右边缘贴紧 `right`），点击后在分支行下方弹出悬浮搜索框。
+/// 返回按钮的左边缘。
+fn draw_filter_toggle(
+    app: &App,
+    frame: &mut Frame<'_>,
+    row: Rect,
+    right: f32,
+    clip: Rect,
+    hits: &mut Vec<(Rect, CommitTarget)>,
+) -> f32 {
+    let p = &*app.palette;
+    let button = Rect::new(right - BUTTON_SMALL, row.y, BUTTON_SMALL, row.h);
+    let active = !app.git.commit.filter.text().is_empty();
+    let open = app.commit_filter_shown();
+    let hovered = app.pointer.hover == Hover::Commit(CommitTarget::FilterToggle);
+    draw_button(frame, p, button, clip, hovered, open);
+    let color = if active {
+        p.accent
+    } else if hovered || open {
+        p.text
+    } else {
+        p.text_muted
+    };
+    icons::magnifier(frame, center(button), color, clip);
+    hits.push((button, CommitTarget::FilterToggle));
     button.x
 }
 

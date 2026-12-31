@@ -608,6 +608,12 @@ pub enum CommitTarget {
     LastCommit,
     /// 合并、变基暂停时说明条右端的「中止」按钮。
     Abort,
+    /// 分支行同步控件旁的放大镜按钮：打开或聚焦更改文件悬浮搜索框。
+    FilterToggle,
+    /// 更改文件悬浮搜索框卡片本体（拦截点击以保持输入框焦点）。
+    FilterBox,
+    /// 更改文件悬浮搜索框右端的清空并关闭按钮。
+    FilterClear,
     /// 固定在列表顶部的组或目录：列表先滚到它真正那一行停在固定的位置（画面不动），再收起或
     /// 展开。
     ///
@@ -681,6 +687,8 @@ pub(crate) struct CommitParts {
     pub location: Option<Rect>,
     /// 分支行。
     pub branch: Rect,
+    /// 更改列表上方的悬浮模糊搜索框；未打开且搜索词为空时为 `None`。
+    pub filter: Option<Rect>,
     /// 「上一次提交」那一栏（整个侧栏宽，在视图底部或提交卡片上面）及其右端的「撤销」「⋯」两个
     /// 按钮。
     ///
@@ -778,6 +786,10 @@ impl Slide {
 pub(crate) struct CommitState {
     /// 提交信息，可以多行。
     pub message: TextField,
+    /// 更改文件的模糊搜索框。
+    pub filter: TextField,
+    /// 更改文件的悬浮搜索框是否打开。
+    pub(crate) filter_open: bool,
     /// 提交信息折行以后有几行（绘制前按框的宽度量出来），框的高度跟着它长。
     pub message_lines: usize,
     /// 行数变化后框高过渡的起始高度（逻辑像素）与时钟；不在过渡中时为 `None`。
@@ -1009,13 +1021,18 @@ impl CommitState {
         self.picks.version()
     }
 
-    /// 清掉选中的文件和多选（换目录时）。
+    /// 清掉选中的文件和多选（换目录时），同时清空变更文件搜索词。
     pub(crate) fn clear_selection(&mut self) {
         self.selected = None;
         self.other_selected = None;
         self.marked.clear();
         self.anchor = None;
         self.cursor = None;
+        self.filter_open = false;
+        if !self.filter.text().is_empty() {
+            self.filter.set_text("");
+            self.layout += 1;
+        }
     }
 }
 
@@ -1023,6 +1040,8 @@ impl Default for CommitState {
     fn default() -> Self {
         CommitState {
             message: TextField::multiline(),
+            filter: TextField::default(),
+            filter_open: false,
             message_lines: 1,
             message_motion: None,
             button_motion: None,
@@ -1261,6 +1280,114 @@ impl App {
     pub(in crate::app) fn settle_commit_focus(&mut self) {
         if self.focus == Focus::CommitMessage && !self.commit_compose_shown() {
             self.set_focus(Focus::CommitList);
+        }
+        if !self.commit_filter_available() && self.git.commit.filter.text().is_empty() {
+            self.git.commit.filter_open = false;
+        }
+        if self.focus == Focus::CommitFilter && !self.commit_filter_shown() {
+            self.set_focus(Focus::CommitList);
+        }
+    }
+
+    /// 当前仓库是否可以使用更改文件搜索（有更改或搜索框内仍有过滤词）。
+    pub(crate) fn commit_filter_available(&self) -> bool {
+        !self.git.commit.filter.text().is_empty()
+            || self
+                .git
+                .status
+                .as_ref()
+                .is_some_and(|s| !s.entries.is_empty())
+    }
+
+    /// 更改文件悬浮搜索框当前是否应显示：主动打开，或框内有搜索词。
+    pub(crate) fn commit_filter_shown(&self) -> bool {
+        self.commit_filter_available()
+            && (self.git.commit.filter_open || !self.git.commit.filter.text().is_empty())
+    }
+
+    /// 打开并聚焦提交视图的更改文件悬浮搜索框，选中已有文本。
+    pub(in crate::app) fn open_commit_filter(&mut self) {
+        if !self.commit_filter_available() {
+            return;
+        }
+        self.git.commit.filter_open = true;
+        self.git.commit.filter.select_all();
+        self.set_focus(Focus::CommitFilter);
+        self.request_redraw();
+    }
+
+    /// 点击放大镜按钮：浮层未开时打开并聚焦；浮层已开且为空时收起；已有搜索词时重新聚焦以便编辑。
+    pub(in crate::app) fn toggle_commit_filter(&mut self) {
+        if self.git.commit.filter_open && self.git.commit.filter.text().is_empty() {
+            self.close_commit_filter();
+        } else {
+            self.open_commit_filter();
+        }
+    }
+
+    /// 清空搜索词并收起更改文件悬浮搜索框，恢复完整变更列表。
+    pub(in crate::app) fn close_commit_filter(&mut self) {
+        let had_text = !self.git.commit.filter.text().is_empty();
+        let was_open = self.git.commit.filter_open;
+        if !had_text && !was_open {
+            return;
+        }
+        self.git.commit.filter_open = false;
+        if had_text {
+            self.git.commit.filter.set_text("");
+            self.commit_filter_changed();
+        }
+        if self.focus == Focus::CommitFilter {
+            self.set_focus(Focus::CommitList);
+        }
+        self.request_redraw();
+    }
+
+    /// 每次按键、鼠标按下后收拾悬浮搜索框：搜索词为空且焦点已离开时自动收起；
+    /// 已输入关键字时始终保留悬浮框和筛选，直到按 `Esc` 或点击 `×`。
+    pub(in crate::app) fn settle_commit_filter(&mut self) {
+        if self.git.commit.filter_open
+            && self.git.commit.filter.text().is_empty()
+            && self.focus != Focus::CommitFilter
+        {
+            self.git.commit.filter_open = false;
+            self.request_redraw();
+        }
+    }
+
+    /// 更改文件模糊搜索词变化：刷新行缓存并回到列表顶部。
+    pub(in crate::app) fn commit_filter_changed(&mut self) {
+        self.git.commit.layout += 1;
+        self.git.commit.scroll = 0.0;
+        self.git.commit.overflow = None;
+    }
+
+    /// 更改文件模糊搜索框中的按键：
+    /// - `Esc`：清空过滤词并收起悬浮搜索框，焦点回到改动列表；
+    /// - `Enter` / `↓`：定位到第一个匹配的变更文件并预览差异，焦点交回改动列表。
+    pub(in crate::app) fn on_key_commit_filter(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        base: &str,
+        cmd: bool,
+    ) {
+        use winit::keyboard::{Key, NamedKey};
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.close_commit_filter(),
+            Key::Named(NamedKey::Enter | NamedKey::ArrowDown) => {
+                let first = self.commit_rows().iter().find_map(|row| match row {
+                    CommitRow::File { index, .. } => {
+                        self.commit_entry(*index).map(|e| e.path.clone())
+                    }
+                    _ => None,
+                });
+                self.set_focus(Focus::CommitList);
+                if let Some(path) = first {
+                    self.select_commit_file(path);
+                }
+                self.request_redraw();
+            }
+            _ => self.on_key_field(event, base, cmd),
         }
     }
 

@@ -1109,6 +1109,10 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             };
             Some((rect, label.to_owned()))
         }
+        Hover::Commit(target @ CommitTarget::FilterToggle) => {
+            let rect = app.hits.commit.iter().find(|(_, t)| *t == target)?.0;
+            Some((rect, t!("git-tip-filter").to_owned()))
+        }
         // 同步控件上没有文字，要做的事写在这里。
         Hover::Commit(target @ CommitTarget::Sync) => {
             let rect = app.hits.commit.iter().find(|(_, t)| *t == target)?.0;

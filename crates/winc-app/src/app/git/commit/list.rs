@@ -874,6 +874,9 @@ impl App {
                     self.select_commit_file(path);
                 }
             }
+            Key::Named(NamedKey::Escape) if self.commit_filter_shown() => {
+                self.close_commit_filter();
+            }
             Key::Named(NamedKey::Escape) if self.editor.active.is_some() => {
                 self.set_focus(Focus::Editor);
             }

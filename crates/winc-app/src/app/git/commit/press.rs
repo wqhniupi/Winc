@@ -32,6 +32,9 @@ impl App {
             return;
         }
         match target {
+            CommitTarget::FilterToggle => self.toggle_commit_filter(),
+            CommitTarget::FilterBox => self.set_focus(Focus::CommitFilter),
+            CommitTarget::FilterClear => self.close_commit_filter(),
             CommitTarget::History(target) => self.press_history(target),
             CommitTarget::Stashes
             | CommitTarget::StashDropAll

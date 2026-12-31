@@ -353,21 +353,33 @@ impl CommitState {
 
     /// 排列表：每组一行标题，没收起的组下面按目录排成树（或者平铺）。
     ///
-    /// 无自定义列表时空的组不显示；存在自定义列表时，默认列表和各自定义列表即使为空也显示，
-    /// 以便切换活动列表或移入文件。`root` 是仓库的根目录，文件的路径按它算相对路径。
+    /// 无自定义列表时原本为空的组不显示；存在自定义列表时，默认列表和各自定义列表即使为空也显示，
+    /// 以便切换活动列表或移入文件。搜索过滤时保留原本有文件的分组标题（匹配为空时显示 0），且
+    /// 保持并尊重各分组与目录的折叠状态。`root` 是仓库的根目录，文件的路径按它算相对路径。
     pub(in crate::app::git) fn build_rows(&self, status: &Status, root: &Path) -> CommitRows {
         let mut out = CommitRows::default();
+        let query = crate::app::input::palette::needle(self.filter.text());
+        let filtering = !query.is_empty();
         let has_custom = !self.staging && self.has_custom_changelists(root);
         for group in self.groups_for(Some(root)) {
-            let files: Vec<(usize, &Path)> = status
+            let mut group_files: Vec<(usize, &Path)> = status
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| self.group_holds(Some(root), group, e))
                 .map(|(i, e)| (i, e.path.strip_prefix(root).unwrap_or(&e.path)))
                 .collect();
-            let keep_empty =
-                has_custom && matches!(group, CommitGroup::Changes | CommitGroup::Custom(_));
+            let had_files = !group_files.is_empty();
+            if filtering {
+                group_files.retain(|(_, rel)| {
+                    let rel_text = rel.to_string_lossy();
+                    crate::app::input::palette::rate(&query, &rel_text).is_some()
+                });
+            }
+            let files = group_files;
+            let keep_empty = (has_custom
+                && matches!(group, CommitGroup::Changes | CommitGroup::Custom(_)))
+                || (filtering && had_files);
             if files.is_empty() && !keep_empty {
                 continue;
             }

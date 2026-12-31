@@ -117,7 +117,17 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
             draw_other_rows(app, frame, parts.list, block, &mut hits);
         }
         (Some(status), _) if !status.entries.is_empty() => {
-            draw_list(app, frame, &parts, status, &mut hits);
+            if !app.git.commit.filter.text().is_empty() && app.commit_rows().is_empty() {
+                draw_empty_state(
+                    app,
+                    frame,
+                    (parts.list, sidebar_span(app)),
+                    t!("git-commit-filter-empty"),
+                    None,
+                );
+            } else {
+                draw_list(app, frame, &parts, status, &mut hits);
+            }
         }
         // 当前仓库没有更改而其他仓库有内容可列：不画空状态，列出其他仓库。
         (Some(_), _) if !app.commit_other_rows().is_empty() => {
@@ -154,6 +164,7 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     let widths = app.track_context_row(widths);
     draw_context(app, frame, &parts, widths, &mut hits);
     draw_banner(app, frame, &parts, &mut hits);
+    let filter_caret = draw_filter(app, frame, &parts, &mut hits);
     draw_history(app, frame, &parts, &mut hits);
     // 提交历史一组的滚动条贴在组内各行的右边，放得下时没有。
     if let Some(rows) = app.history_rows_area() {
@@ -173,11 +184,76 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     draw_worktrees(app, frame, &parts, &mut hits);
     draw_stashes(app, frame, &parts, &mut hits);
     draw_undo(app, frame, &parts, &mut hits);
-    let caret = draw_compose(app, frame, &parts, wrap, &mut hits);
+    let caret = draw_compose(app, frame, &parts, wrap, &mut hits).or(filter_caret);
     app.hits.commit = hits;
     app.git.commit.hits_generation = app.git.generation;
     app.git.commit.history.hits_drawn();
     caret
+}
+
+/// 绘制分支行下方的悬浮模糊搜索卡片，返回聚焦时的光标矩形（供输入法候选框定位）。
+///
+/// 右端始终显示关闭按钮（`CommitTarget::FilterClear`），点击清空筛选并收起悬浮框。
+fn draw_filter(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    parts: &CommitParts,
+    hits: &mut Vec<(Rect, CommitTarget)>,
+) -> Option<Rect> {
+    let Some(card) = parts.filter else {
+        app.git.commit.filter.view.area = Rect::default();
+        return None;
+    };
+    let p = &*app.palette;
+    let sidebar = app.layout.sidebar_content();
+    let clip = card.intersect(sidebar);
+    if clip.w <= 0.0 || clip.h <= 0.0 {
+        app.git.commit.filter.view.area = Rect::default();
+        return None;
+    }
+
+    draw_floating_bar(frame, p, card, sidebar);
+
+    let inner = card.inset(4.0, 4.0);
+    let focused = app.focus == Focus::CommitFilter;
+    let clear_room = 22.0;
+
+    field_box(app, frame, inner, p.popup_bg, focused, false);
+    icons::magnifier(
+        frame,
+        (inner.x + 14.0, inner.y + inner.h / 2.0),
+        p.text_dim,
+        clip,
+    );
+
+    let area = Rect::new(
+        inner.x + 26.0,
+        inner.y,
+        (inner.w - 26.0 - clear_room).max(0.0),
+        inner.h,
+    );
+    let mut field = std::mem::take(&mut app.git.commit.filter);
+    let placeholder = t!("git-commit-filter-placeholder");
+    let caret = draw_bar_field(app, frame, area, &mut field, placeholder, focused);
+    app.git.commit.filter = field;
+
+    let clear = Rect::new(
+        inner.right() - 22.0,
+        inner.y + (inner.h - 18.0) / 2.0,
+        18.0,
+        18.0,
+    );
+    let hovered = app.pointer.hover == Hover::Commit(CommitTarget::FilterClear);
+    if hovered {
+        frame.rect_clipped(clear, RADIUS_ROW, p.hover, clip);
+    }
+    let color = if hovered { p.text } else { p.text_muted };
+    icons::close(frame, center(clear), 7.0, color, clear.intersect(clip));
+    // 先记录关闭按钮再记录悬浮卡片本体（`layout::hit` 正向匹配先命中者优先）。
+    hits.push((clear.intersect(clip), CommitTarget::FilterClear));
+    hits.push((clip, CommitTarget::FilterBox));
+
+    focused.then_some(caret).flatten()
 }
 
 /// 储藏一组的标题和各条储藏的名字离底色左边的距离（逻辑像素）：标题紧跟在箭头后面，和改动列表组

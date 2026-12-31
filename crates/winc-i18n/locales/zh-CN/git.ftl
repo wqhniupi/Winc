@@ -861,3 +861,6 @@ git-combined-next = 下一处更改
 git-combined-collapse-files = 折叠所有文件
 git-combined-expand-files = 展开所有文件
 git-generate-prompt-failed = 无法访问提交信息提示词：{ $error }
+git-commit-filter-placeholder = 筛选更改的文件…
+git-commit-filter-empty = 没有匹配的更改文件
+git-tip-filter = 筛选更改的文件

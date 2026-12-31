@@ -64,7 +64,15 @@ impl App {
         };
         let (commit, commit_menu, push, generate) = buttons;
         let top = banner.map_or(branch.bottom(), |(rect, _)| rect.bottom());
-        let list_y = top + SIDEBAR_LIST_GAP;
+        let filter = self.commit_filter_shown().then(|| {
+            Rect::new(
+                inner_x,
+                top + SIDEBAR_LIST_GAP,
+                inner_w,
+                crate::layout::PANEL_FIELD + 8.0,
+            )
+        });
+        let list_y = filter.map_or(top, |rect| rect.bottom()) + SIDEBAR_LIST_GAP;
         let above = match (card, undo) {
             // 卡片滑入、滑出时这段间隔按露出比例伸缩，卡片完全收起时列表的下沿与视图底部重合。
             (Some(card), _) => card.y - SIDEBAR_LIST_GAP * card_share,
@@ -111,6 +119,7 @@ impl App {
             tools,
             location,
             branch,
+            filter,
             banner,
             card,
             message,

@@ -17,6 +17,7 @@ impl App {
         }
         self.mouse_pressed(button);
         self.settle_tree();
+        self.settle_commit_filter();
     }
 
     /// 鼠标下是否是一个一次性的按钮，其操作应在松开时才执行。
@@ -60,6 +61,7 @@ impl App {
         if self.target_at(px, py) == self.target_at(x, y) {
             self.mouse_pressed(MouseButton::Left);
             self.settle_tree();
+            self.settle_commit_filter();
         }
     }
 
@@ -270,6 +272,21 @@ impl App {
         }
         if self.tabs.rename.is_some() && self.field_at(x, y) != Some(Focus::TabRename) {
             self.finish_tab_rename(true);
+        }
+        // 更改文件悬浮搜索框内容为空时，点到卡片和放大镜之外即自动收起；已有搜索词时保留。
+        if self.git.commit.filter_open
+            && self.git.commit.filter.text().is_empty()
+            && self.field_at(x, y) != Some(Focus::CommitFilter)
+            && !matches!(
+                hit(&self.hits.commit, x, y),
+                Some(
+                    crate::app::CommitTarget::FilterToggle
+                        | crate::app::CommitTarget::FilterBox
+                        | crate::app::CommitTarget::FilterClear,
+                )
+            )
+        {
+            self.close_commit_filter();
         }
         if self.overlays.color_picker.is_some() {
             if button == MouseButton::Left && self.press_color_picker(x, y) {

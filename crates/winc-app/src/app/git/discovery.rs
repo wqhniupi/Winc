@@ -390,7 +390,10 @@ impl App {
             if self.panels.sidebar.view == SidebarView::Commit {
                 self.set_sidebar_view(SidebarView::Files);
             }
-            if matches!(self.focus, Focus::CommitMessage | Focus::CommitList) {
+            if matches!(
+                self.focus,
+                Focus::CommitMessage | Focus::CommitFilter | Focus::CommitList
+            ) {
                 let focus = if self.editor.active.is_some() {
                     Focus::Editor
                 } else {

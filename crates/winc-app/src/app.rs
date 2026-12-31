@@ -594,6 +594,8 @@ pub enum Focus {
     SettingsSearch,
     /// 侧栏提交视图的提交信息输入框。
     CommitMessage,
+    /// 侧栏提交视图的更改文件模糊搜索框。
+    CommitFilter,
     /// 侧栏提交视图的改动列表。
     CommitList,
     /// 文件视图底部大纲的符号列表。

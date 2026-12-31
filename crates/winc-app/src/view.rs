@@ -704,10 +704,9 @@ fn draw_search_field(
     }
 }
 
-/// 侧栏中空列表说明的居中范围（逻辑像素）：顶栏以下的整个侧栏。
+/// 侧栏中空列表说明的居中范围（逻辑像素）：顶栏以下、项目图标条右侧的侧栏内容区。
 fn sidebar_span(app: &App) -> Rect {
-    let s = app.layout.sidebar;
-    Rect::new(s.x, TOP_BAR_END, s.w, (s.bottom() - TOP_BAR_END).max(0.0))
+    app.layout.sidebar_content()
 }
 
 /// 空状态说明和下面按钮之间的距离（逻辑像素）：比说明的两行之间宽，看得出按钮不是说明的一部分。

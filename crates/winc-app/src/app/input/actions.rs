@@ -471,6 +471,16 @@ impl App {
             Find if matches!(self.focus, Focus::Tree | Focus::TreeFilter) => {
                 self.open_tree_filter()
             }
+            // 提交视图中 `⌘F` 打开并聚焦更改文件的悬浮模糊搜索框。
+            Find if self.commit_shown()
+                && matches!(
+                    self.focus,
+                    Focus::CommitList | Focus::CommitMessage | Focus::CommitFilter
+                )
+                && self.commit_filter_available() =>
+            {
+                self.open_commit_filter()
+            }
             // 焦点在终端、终端查找框或终端标签的改名框中时，查找命令作用于终端，改名先提交。
             Find | FindNext | FindPrevious
                 if self.key_context() == Context::Terminal && self.terminal.tab().is_some() =>

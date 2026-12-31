@@ -553,7 +553,19 @@ impl App {
                 self.set_focus(focus);
                 self.click_field(x, y);
             } else if let Some(target) = hit(&self.hits.commit, x, y) {
+                if self.focus == Focus::CommitFilter
+                    && !matches!(
+                        target,
+                        crate::app::CommitTarget::FilterToggle
+                            | crate::app::CommitTarget::FilterClear
+                            | crate::app::CommitTarget::FilterBox
+                    )
+                {
+                    self.set_focus(Focus::CommitList);
+                }
                 self.press_commit(target);
+            } else if self.focus == Focus::CommitFilter {
+                self.set_focus(Focus::CommitList);
             }
             self.request_redraw();
             return true;
@@ -637,6 +649,11 @@ impl App {
             (Focus::GlobalReplace, shown && g.replace_open, &g.replace),
             (Focus::GlobalInclude, shown && g.details_open, &g.include),
             (Focus::GlobalExclude, shown && g.details_open, &g.exclude),
+            (
+                Focus::CommitFilter,
+                self.commit_shown() && self.commit_filter_shown(),
+                &self.git.commit.filter,
+            ),
             (
                 Focus::CommitMessage,
                 self.commit_shown() && self.commit_compose_shown(),
