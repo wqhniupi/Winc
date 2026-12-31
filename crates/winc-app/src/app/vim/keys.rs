@@ -6,7 +6,7 @@
 use winc_i18n::t;
 
 use crate::app::{App, NoticeAction, NoticeKind};
-use crate::keymap::{Binding, KeyCode, Mods, Stroke};
+use winc_keymap::{Binding, KeyCode, Mods, Stroke};
 
 /// 返回 `Ctrl` 与字符 `c` 的组合在配置 `vim.handleKeys` 中的名字，如 `ctrl+v`。
 fn config_name(c: char) -> String {
@@ -18,15 +18,23 @@ fn mac() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// Vim 层是否有以 `Ctrl` 与字符 `c` 开头的命令（任一模式）。
-fn vim_defines(c: char) -> bool {
-    let notation = winc_vim::notation::write(&[winc_vim::Key::ctrl(c)]);
-    (winc_vim::command::ENTRIES.iter()).any(|entry| entry.keys.starts_with(&notation))
+/// Vim 层是否有以 `Ctrl` 与字符 `c` 开头的命令（任一模式），`helix` 为真时按 Helix 键位。
+fn vim_defines(c: char, helix: bool) -> bool {
+    let key = winc_vim::Key::ctrl(c);
+    if helix && winc_vim::helix_defines(key) {
+        return true;
+    }
+    // Helix 的插入模式仍由 Vim 的命令表解析。
+    let notation = winc_vim::notation::write(&[key]);
+    winc_vim::command::ENTRIES.iter().any(|entry| {
+        (!helix || entry.modes.contains(winc_vim::Mode::Insert))
+            && entry.keys.starts_with(&notation)
+    })
 }
 
 /// 返回 `Ctrl` 与字符 `c` 在编辑区对应的第一条绑定；没有时返回 `None`。
 fn editor_binding(c: char) -> Option<Binding> {
-    crate::keymap::editor_binding(Stroke {
+    winc_keymap::editor_binding(Stroke {
         key: KeyCode::Char(c),
         mods: Mods::CTRL,
     })
@@ -44,8 +52,9 @@ impl App {
         if self.vim.is_none() {
             return Vec::new();
         }
+        let helix = self.config.vim_helix == Some(true);
         ('a'..='z')
-            .filter(|&c| vim_defines(c) && editor_binding(c).is_some())
+            .filter(|&c| vim_defines(c, helix) && editor_binding(c).is_some())
             .collect()
     }
 
@@ -104,7 +113,7 @@ impl App {
             return;
         };
         self.update_state(|state| state.vim_keys_noticed = true);
-        let key = crate::layout::ctrl_label(c);
+        let key = winc_layout::ctrl_label(c);
         let action = binding.action.title();
         let message = t!("editor-vim-key-notice", key = key, action = action);
         self.notify_with(NoticeKind::Info, message, NoticeAction::VimKey(c));

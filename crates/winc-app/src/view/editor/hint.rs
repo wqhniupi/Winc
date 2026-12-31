@@ -37,7 +37,7 @@ pub(in crate::view) fn hint_lines(
     let mut lines = Vec::new();
     for part in trimmed.split('\n') {
         let part = part.trim_end_matches('\r');
-        lines.extend(crate::layout::wrap_text(part, room, &mut measure));
+        lines.extend(winc_layout::wrap_text(part, room, &mut measure));
     }
     if lines.is_empty() {
         lines.push("");
@@ -93,7 +93,7 @@ pub(in crate::view) fn draw_pointer_card(app: &mut App, frame: &mut Frame<'_>, i
     .flatten();
     let drawn = app.lsp_pointer_card(index).and_then(|card| {
         let fix = app.lsp_quick_fix_ready(&card);
-        let hover = app.lsp_pointer_hover();
+        let hover = app.lsp_pointer_hover(&card);
         let shown = (TipCard::Diagnostic, app.tooltip_opacity());
         draw_diagnostic_card(app, frame, (&card, hover, fix), shown, diff_anchor)
     });
@@ -151,7 +151,8 @@ impl Bubble {
         let (name_x, top) = app
             .anchor_point(anchor)
             .filter(|&(_, y)| y >= editor.y && y + line_h <= editor.bottom())?;
-        let max_w = TOOLTIP_MAX_WIDTH.min((editor.w - SCROLLBAR_HIT - 16.0).max(min_w));
+        let max_w =
+            TOOLTIP_MAX_WIDTH.min((editor.w - app.layout.scrollbar_hit() - 16.0).max(min_w));
         Some(Self {
             name_x,
             top,

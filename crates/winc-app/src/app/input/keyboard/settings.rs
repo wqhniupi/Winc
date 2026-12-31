@@ -1,7 +1,7 @@
 //! 设置浮层的按键处理。
 
 use super::*;
-use crate::layout::Setting;
+use winc_layout::Setting;
 
 impl App {
     /// 处理设置浮层的按键，包括搜索、文本编辑和控件导航。
@@ -43,7 +43,6 @@ impl App {
                     self.settings_named_key(*key);
                 }
                 _ if cmd && base == "f" => self.focus_settings_search(),
-                _ if cmd && base == "v" => self.paste(),
                 _ => self.on_key_field(event, base, cmd),
             }
             return;
@@ -57,20 +56,15 @@ impl App {
                 {
                     self.edit_field(|field| field.insert("\n"));
                 }
-                Key::Named(NamedKey::Enter) => self.settings_commit_field(),
-                Key::Named(NamedKey::Escape) => self.settings_cancel_field(),
-                Key::Named(NamedKey::Tab) => {
-                    self.settings_move(!self.pointer.modifiers.shift_key())
-                }
-                // 粘贴通过 `paste` 处理，其他文本操作交给输入框。
-                _ if cmd && base == "v" => self.paste(),
+                Key::Named(key) if self.settings_named_key(*key) => {}
+                // 文本操作交给输入框。
                 _ => self.on_key_field(event, base, cmd),
             }
             return;
         }
 
         // 「快捷键」页没有设置行：按键交给页内的搜索框。
-        if self.settings.selected.page() == crate::layout::SettingsPage::Keys
+        if self.settings.selected.page() == winc_layout::SettingsPage::Keys
             && !self.settings_searching()
         {
             self.set_focus(Focus::KeySearch);
@@ -80,10 +74,15 @@ impl App {
 
         match &event.logical_key {
             Key::Named(key) if self.settings_named_key(*key) => {}
-            Key::Character(text) if text == " " && !cmd && self.toggle_focused_plugin() => {}
+            // 部分平台以字符形式上报空格，与命名键执行相同的控件操作。
+            Key::Character(text) if text == " " && !cmd => {
+                self.settings_named_key(NamedKey::Space);
+            }
             _ if cmd && base == "f" => self.focus_settings_search(),
             // 直接打字即开始搜索：焦点移到搜索框，这个字写进去。
-            Key::Character(_) if !cmd && !self.pointer.modifiers.control_key() => {
+            Key::Character(_)
+                if !cmd && !(cfg!(target_os = "macos") && self.pointer.modifiers.control_key()) =>
+            {
                 self.set_focus(Focus::SettingsSearch);
                 self.on_key_field(event, base, cmd);
             }
@@ -105,13 +104,25 @@ impl App {
                 true
             }),
             _ if cmd && matches!(base, "," | "w") => self.close_settings(),
-            _ if cmd && base == "v" => self.paste(),
             _ => self.on_key_field(event, base, cmd),
         }
     }
 
     /// 在设置控件之间移动焦点或激活当前控件。
     pub(in crate::app) fn settings_named_key(&mut self, key: NamedKey) -> bool {
+        if self.focus == Focus::Setting {
+            match key {
+                NamedKey::Enter => self.settings_commit_field(),
+                NamedKey::Escape => self.settings_cancel_field(),
+                NamedKey::Tab => self.settings_move(!self.pointer.modifiers.shift_key()),
+                NamedKey::ArrowUp | NamedKey::ArrowDown if self.editing_stepper() => {
+                    self.edit_stepper(Some(key == NamedKey::ArrowUp));
+                }
+                _ => return false,
+            }
+            return true;
+        }
+
         match key {
             NamedKey::Escape => self.escape_settings(),
             NamedKey::ArrowDown => self.settings_move(true),
@@ -145,7 +156,7 @@ impl App {
             if self.close_plugin_settings() {
                 return;
             }
-            if self.settings.selected.page() == crate::layout::SettingsPage::Plugins
+            if self.settings.selected.page() == winc_layout::SettingsPage::Plugins
                 && !self.settings.plugin_query.text().is_empty()
             {
                 self.settings.plugin_query.set_text("");

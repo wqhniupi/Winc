@@ -10,6 +10,7 @@ use super::*;
 
 mod diagnostics;
 mod interactive;
+mod plugin;
 mod remote;
 mod rename;
 mod snippet;
@@ -23,7 +24,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// 固定应答初始化、打开文档和关闭请求的测试服务器。
 ///
 /// 代码操作依次为来源、重构（不可用）和快速修复三类，菜单按类别分组后快速修复在前。
-/// 逐条记录收到的消息及进程号，供测试核对同步顺序。第三个参数为 `every` 时为每个打开的文档
+/// 逐条记录收到的消息及进程号，供测试核对同步顺序；每条经 `dd` 合并后一次写入，多个服务器
+/// 共用记录文件时各条不会交错。第三个参数为 `every` 时为每个打开的文档
 /// 发布诊断，否则只为第一个参数的 URI 发布；为 `quiet` 时悬停没有结果，补全只有一个候选；
 /// 为 `inlay` 时另外提供内联提示：第 0 行 `()` 之后的返回类型，带说明和写进代码的修改。为 `pull`
 /// 时不发布诊断，改为声明拉取诊断：首次请求返回结果 `r1`，带上 `r1` 的请求返回未变。保存后
@@ -53,7 +55,7 @@ reject() {
 }
 while IFS=' ' read -r header length && IFS= read -r blank; do
     body=$(/bin/dd bs=1 count="${length%?}" 2>/dev/null)
-    printf '{"testPid":"%s",%s\n' "$$" "${body#\{}" >> "$trace"
+    printf '{"testPid":"%s",%s\n' "$$" "${body#\{}" | /bin/dd obs=1048576 2>/dev/null >> "$trace"
     case "$body" in
         *'"method":"initialize"'*)
             if [ "$fail" = fail ]; then
@@ -65,6 +67,9 @@ while IFS=' ' read -r header length && IFS= read -r blank; do
             [ "$fail" = nosync ] && sync='"textDocumentSync":{"openClose":true,"change":0,"save":true}'
             edits='"documentFormattingProvider":true,"documentRangeFormattingProvider":true,"renameProvider":{"prepareProvider":true}'
             fix='"codeActionProvider":{"resolveProvider":true},"executeCommandProvider":{"commands":["sample.fix"]}'
+            case "$uri" in
+                *lsp-fixall*) fix='"codeActionProvider":{"resolveProvider":true,"codeActionKinds":["quickfix","source.fixAll.fake"]},"executeCommandProvider":{"commands":["sample.fix"]}' ;;
+            esac
             cards='"hoverProvider":true,"documentHighlightProvider":true,"completionProvider":{"resolveProvider":true,"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","]}'
             symbols='"workspaceSymbolProvider":true,"documentSymbolProvider":true,"semanticTokensProvider":{"legend":{"tokenTypes":["parameter","function"],"tokenModifiers":[]},"full":{"delta":true},"range":true}'
             inlays=''
@@ -151,15 +156,55 @@ while IFS=' ' read -r header length && IFS= read -r blank; do
             reply "{\"changes\":{\"$uri\":$edit,\"$other\":$edit}}"
             ;;
         *'"method":"textDocument/codeAction"'*)
+            case "$body" in
+                *'"only":["source.fixAll"]'*)
+                    unrelated="{\"title\":\"Unrelated\",\"edit\":{\"changes\":{\"$uri\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":11}},\"newText\":\"dbg\"}]}}}"
+                    reply "[$unrelated,{\"title\":\"Fix all issues\",\"kind\":\"source.fixAll.fake\",\"edit\":null,\"data\":2}]"
+                    continue
+                    ;;
+            esac
             organize='{"title":"Organize declarations","kind":"source.organizeImports","command":{"command":"sample.fix","title":"Organize declarations"}}'
             extract='{"title":"Extract into function","kind":"refactor.extract","disabled":{"reason":"Select a complete expression"}}'
             replace='{"title":"Replace name with a preferred form","kind":"quickfix","isPreferred":true,"data":1}'
             reply "[$organize,$extract,$replace]"
             ;;
         *'"method":"codeAction/resolve"'*)
+            case "$body" in
+                *'"data":2'*)
+                    case "$uri" in
+                        *lsp-save-command*)
+                            reply "{\"title\":\"Fix and run\",\"kind\":\"source.fixAll.fake\",\"edit\":{\"changes\":{\"$uri\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":11}},\"newText\":\"eprint\"}]}},\"command\":{\"command\":\"sample.fix\",\"title\":\"Run\",\"arguments\":[\"cross\"]}}"
+                            ;;
+                        *disabled.rs*)
+                            reply "{\"title\":\"Fix all issues\",\"kind\":\"source.fixAll.fake\",\"disabled\":{\"reason\":\"No applicable fixes\"},\"edit\":{\"changes\":{\"$uri\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":11}},\"newText\":\"eprint\"}]}}}"
+                            ;;
+                        *)
+                            reply "{\"title\":\"Fix all issues\",\"kind\":\"source.fixAll.fake\",\"edit\":{\"changes\":{\"$uri\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":11}},\"newText\":\"eprint\"}]}}}"
+                            ;;
+                    esac
+                    continue
+                    ;;
+            esac
             reply '{"title":"Replace name with a preferred form","command":{"command":"sample.fix","title":"Replace name with a preferred form"}}'
             ;;
         *'"method":"workspace/executeCommand"'*)
+            case "$uri" in
+                *lsp-save-command-busy*) continue ;;
+                *lsp-save-command*)
+                    edit='[{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":7}},"newText":"fixed"}]'
+                    case "$body" in
+                        *'"arguments":["cross"]'*)
+                            send "{\"jsonrpc\":\"2.0\",\"id\":\"cross\",\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":{\"changes\":{\"$uri\":$edit,\"${uri%/*}/a.txt\":$edit}}}}"
+                            ;;
+                        *)
+                            send "{\"jsonrpc\":\"2.0\",\"id\":\"stale\",\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":\"$uri\",\"version\":999},\"edits\":$edit}]}}}"
+                            send "{\"jsonrpc\":\"2.0\",\"id\":\"valid\",\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":{\"changes\":{\"$uri\":$edit}}}}"
+                            ;;
+                    esac
+                    reply null
+                    continue
+                    ;;
+            esac
             reply null
             case "$uri" in
                 *lsp-stale-edit*) sleep 0.5 ;;
@@ -232,6 +277,7 @@ fn server_app(name: &str, fail: bool) -> (App, PathBuf, ServerKey, PathBuf) {
         user_options: None,
         overrides: Vec::new(),
         plugin_env: false,
+        python: None,
         project: None,
         env: Vec::new(),
     };
@@ -308,6 +354,15 @@ fn starts(trace: &Path) -> usize {
     methods(trace).iter().filter(|m| *m == "initialize").count()
 }
 
+/// 服务器收到的请求或通知所指向的文档。
+fn document_uri(frame: &winc_config::Json) -> Option<&str> {
+    frame
+        .get("params")?
+        .get("textDocument")?
+        .get("uri")?
+        .as_str()
+}
+
 /// 最新的 `root` 服务器是否收到了 `file` 的打开通知，且尚未关闭它。
 fn opened_on(trace: &Path, root: &Path, file: &Path) -> bool {
     let Ok(frames) = std::fs::read_to_string(trace) else {
@@ -338,12 +393,7 @@ fn opened_on(trace: &Path, root: &Path, file: &Path) -> bool {
         } else if server == Some(pid) {
             if method == Some("shutdown") {
                 open = false;
-            } else if params
-                .and_then(|params| params.get("textDocument"))
-                .and_then(|doc| doc.get("uri"))
-                .and_then(winc_config::Json::as_str)
-                == Some(uri.as_str())
-            {
+            } else if document_uri(&frame) == Some(uri.as_str()) {
                 match method {
                     Some("textDocument/didOpen") => open = true,
                     Some("textDocument/didClose") => open = false,
@@ -893,6 +943,7 @@ fn plugin_servers_found_in_project_folders_ask_before_starting() {
         user_options: None,
         overrides: Vec::new(),
         plugin_env: false,
+        python: None,
         project: None,
         env: Vec::new(),
     };
@@ -957,4 +1008,82 @@ fn invalid_project_config_keeps_the_last_approved_server_options() {
         1
     );
     finish_server_fixture(app, dir);
+}
+
+/// 将主题色换算为 8 位 RGB 三元组，供离屏快照像素对比使用。
+fn color_rgb(c: cpui_render::Color) -> [i32; 3] {
+    [
+        (c.r * 255.0).round() as i32,
+        (c.g * 255.0).round() as i32,
+        (c.b * 255.0).round() as i32,
+    ]
+}
+
+/// 返回两个 8 位 RGB 颜色的平方欧氏距离。
+fn rgb_dist2(a: [i32; 3], b: [i32; 3]) -> i32 {
+    (a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2) + (a[2] - b[2]).pow(2)
+}
+
+/// 计算 `px - bg` 与 `fg - bg` 的余弦相似度；对前景色在背景上的任意抗锯齿混合系数保持不变。
+fn blend_cosine(px: [i32; 3], bg: [i32; 3], fg: [i32; 3]) -> f64 {
+    let v = [
+        (px[0] - bg[0]) as f64,
+        (px[1] - bg[1]) as f64,
+        (px[2] - bg[2]) as f64,
+    ];
+    let u = [
+        (fg[0] - bg[0]) as f64,
+        (fg[1] - bg[1]) as f64,
+        (fg[2] - bg[2]) as f64,
+    ];
+    let dot = v[0] * u[0] + v[1] * u[1] + v[2] * u[2];
+    let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+        * (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+    if norm > 0.0 { dot / norm } else { 0.0 }
+}
+
+/// 扫描当前差异视图第 `side` 侧 `line` 行 `cols` 列区域，返回相对编辑区底色对比度最高的像素
+/// 及其平方距离。
+fn diff_peak_pixel(
+    app: &App,
+    side: usize,
+    line: usize,
+    cols: std::ops::Range<usize>,
+) -> ([i32; 3], i32) {
+    let view = app.editor.active().unwrap().diff.as_deref().unwrap();
+    let parts = app.diff_parts(view);
+    let pane = parts.panes[side];
+    let cell = app.metrics.cell;
+    let lh = app.fonts.line_height;
+    let x0 = ((pane.text.x + crate::app::diff::DIFF_TEXT_PAD + cols.start as f32 * cell) * SCALE)
+        .floor()
+        .max(0.0) as usize;
+    let x1 = ((pane.text.x + crate::app::diff::DIFF_TEXT_PAD + cols.end as f32 * cell) * SCALE)
+        .ceil()
+        .max(0.0) as usize;
+    let y0 = ((parts.body.y + line as f32 * lh) * SCALE).floor().max(0.0) as usize;
+    let y1 = ((parts.body.y + (line + 1) as f32 * lh) * SCALE)
+        .ceil()
+        .max(0.0) as usize;
+    let bg = color_rgb(app.palette.editor_bg);
+    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+    let (w, h) = (image.width as usize, image.height as usize);
+    let mut peak = bg;
+    let mut best = 0;
+    for y in y0..y1.min(h) {
+        for x in x0..x1.min(w) {
+            let px = image.pixels[y * w + x];
+            let c = [
+                ((px >> 16) & 0xff) as i32,
+                ((px >> 8) & 0xff) as i32,
+                (px & 0xff) as i32,
+            ];
+            let d = rgb_dist2(c, bg);
+            if d > best {
+                best = d;
+                peak = c;
+            }
+        }
+    }
+    (peak, best)
 }

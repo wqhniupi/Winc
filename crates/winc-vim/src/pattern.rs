@@ -117,7 +117,7 @@ fn has_uppercase(chars: &[char]) -> bool {
 }
 
 /// 把字面字符 `c` 写入正则，必要时转义。
-fn push_literal(out: &mut String, c: char) {
+pub(crate) fn push_literal(out: &mut String, c: char) {
     if "\\.+*?()|[]{}^$#&-~".contains(c) {
         out.push('\\');
     }
@@ -461,7 +461,10 @@ impl Translator<'_> {
                 while digits < max
                     && let Some(digit) = self.get(self.at).and_then(|c| c.to_digit(radix))
                 {
-                    value = value.checked_mul(radix).ok_or(at)? + digit;
+                    value = value
+                        .checked_mul(radix)
+                        .and_then(|value| value.checked_add(digit))
+                        .ok_or(at)?;
                     self.at += 1;
                     digits += 1;
                 }
@@ -647,7 +650,10 @@ impl Translator<'_> {
                         while digits < max
                             && let Some(digit) = self.get(pos).and_then(|c| c.to_digit(radix))
                         {
-                            value = value.checked_mul(radix).ok_or(at)? + digit;
+                            value = value
+                                .checked_mul(radix)
+                                .and_then(|value| value.checked_add(digit))
+                                .ok_or(at)?;
                             pos += 1;
                             digits += 1;
                         }

@@ -2,7 +2,7 @@
 //! 后退与前进、快捷键、编辑命令，以及粘滞滚动。
 
 use super::*;
-use crate::app::editor::definition::PlacesKind;
+use crate::app::editor::definition::{PlacesKind, local_place};
 
 /// 将光标放在当前文档中 `word` 第 `nth` 次出现（从 0 起）的位置，偏移为词首之后 1 个字符。
 fn caret_on(app: &mut App, word: &str, nth: usize) {
@@ -59,7 +59,7 @@ fn a_member_call_goes_to_the_receiver_type_not_the_same_name_here() {
     let mut app = app_with(&dir, false);
     let open = |app: &mut App| app.open_path(&dir.join("LoginController.java"));
     let listed = |app: &App| -> Vec<(String, usize)> {
-        let places = app.overlays.picker.places.as_ref().unwrap();
+        let places = app.overlays.picker.places().unwrap();
         assert_eq!(places.kind, PlacesKind::Definitions);
         places
             .items
@@ -101,4 +101,161 @@ fn a_member_call_goes_to_the_receiver_type_not_the_same_name_here() {
     );
     app.close_picker();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 在旁边窗格转到定义：未分栏时向右拆分并在右窗格打开定义，原窗格保持调用处不动；
+/// 切回左窗格再对另一符号调用时，更新右窗格而不影响左窗格。
+#[test]
+fn go_to_definition_beside_keeps_call_site_pane_and_updates_side_pane() {
+    let dir = sample_folder("def-beside");
+    let caller = dir.join("caller.rs");
+    let first = dir.join("first.rs");
+    let second = dir.join("second.rs");
+    std::fs::write(
+        &caller,
+        "fn helper() {}\nfn run() {\n    alpha();\n    beta();\n    helper();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(&first, "pub fn alpha() {}\n").unwrap();
+    std::fs::write(&second, "pub fn beta() {}\n").unwrap();
+
+    let mut app = app_with(&dir, false);
+    app.open_path(&caller);
+    assert!(!app.editor.panes.is_split());
+
+    // 光标放到 alpha，调用在旁边窗格转到定义。
+    let text = app
+        .editor
+        .active()
+        .unwrap()
+        .text_range(0, usize::MAX)
+        .unwrap();
+    let alpha_pos = text.find("alpha").unwrap();
+    app.select(alpha_pos, alpha_pos);
+    app.go_to_definition_beside();
+    app.poll_definitions();
+    assert!(app.editor.panes.is_split());
+    assert_eq!(
+        app.editor.active().and_then(|d| d.path.as_deref()),
+        Some(first.as_path())
+    );
+
+    // 切回左窗格，确认调用文件与光标位置均未改变，再对 beta 调用。
+    app.cycle_pane(false);
+    assert_eq!(
+        app.editor.active().and_then(|d| d.path.as_deref()),
+        Some(caller.as_path())
+    );
+    assert_eq!(app.editor.active().unwrap().selection.head, alpha_pos);
+
+    let beta_pos = text.find("beta").unwrap();
+    app.select(beta_pos, beta_pos);
+    app.go_to_definition_beside();
+    app.poll_definitions();
+    assert_eq!(
+        app.editor.active().and_then(|d| d.path.as_deref()),
+        Some(second.as_path())
+    );
+    app.cycle_pane(false);
+    assert_eq!(
+        app.editor.active().and_then(|d| d.path.as_deref()),
+        Some(caller.as_path())
+    );
+    assert_eq!(app.editor.active().unwrap().selection.head, beta_pos);
+
+    // 已分栏（右窗格为 second.rs）时，对同文件内的 helper 调用在旁边窗格转到定义：
+    // 右窗格应打开 caller.rs 并跳到 helper 定义，而不是跳进 second.rs。
+    let helper_call = text.rfind("helper").unwrap();
+    app.select(helper_call, helper_call);
+    app.go_to_definition_beside();
+    assert_eq!(
+        app.editor.active().and_then(|d| d.path.as_deref()),
+        Some(caller.as_path())
+    );
+    assert_eq!(
+        app.editor
+            .active()
+            .unwrap()
+            .text()
+            .pos_to_line_col(app.editor.active().unwrap().selection.from())
+            .0,
+        0
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 无 LSP 时按关联语言收敛项目定义搜索，跳过游戏场景等无关文本资产文件（#2864）。
+#[test]
+fn definition_search_scopes_to_related_languages_and_skips_unrelated_assets() {
+    let dir = sample_folder("def-csharp-scope");
+    let player = dir.join("Player.cs");
+    let enemy = dir.join("Enemy.cs");
+    let scene = dir.join("Main.unity");
+    std::fs::write(
+        &player,
+        "class Player {\n    Enemy target;\n    MonoBehaviour owner;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(&enemy, "class Enemy {}\n").unwrap();
+    std::fs::write(&scene, "class Enemy {}\nclass MonoBehaviour {}\n").unwrap();
+
+    let mut app = app_with(&dir, false);
+    app.open_path(&player);
+
+    // 1. 项目内有 C# 定义时直接跳到 `.cs`，不列出 `.unity` 资产文件中的同名文本。
+    caret_on(&mut app, "Enemy", 0);
+    app.go_to_definition();
+    app.poll_definitions();
+    assert_eq!(active_name(&app), "Enemy.cs");
+
+    // 2. 引擎外部类在 `.cs` 中无定义时，同样跳过 `.unity` 资产文件，不会误跳到场景文件。
+    app.open_path(&player);
+    caret_on(&mut app, "MonoBehaviour", 0);
+    app.go_to_definition();
+    app.poll_definitions();
+    assert_eq!(active_name(&app), "Player.cs");
+    assert!(app.overlays.picker.places().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 单击用法默认在当前窗格打开。按住 Alt 单击时，无论设置如何都在旁边窗格打开。
+#[test]
+fn open_places_beside_controls_clicking_a_places_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.rs");
+    std::fs::write(&main, "fn run() {}\n").unwrap();
+    let usage = "run();\n";
+    let text = ropey::Rope::from_str(usage);
+    let items = ["first.rs", "second.rs"].map(|file| {
+        let path = dir.path().join(file);
+        std::fs::write(&path, usage).unwrap();
+        local_place(&path, file, &text, 0, 0, 3)
+    });
+
+    let mut app = app_with(&main, false);
+    let origin = app.editor.panes.focused;
+    let plain = ModifiersState::empty();
+    for (setting, modifiers, beside) in [
+        (None, plain, false),
+        (Some(false), plain, false),
+        (Some(false), ModifiersState::ALT, true),
+        (Some(true), plain, true),
+        (Some(true), ModifiersState::ALT, true),
+    ] {
+        app.config.open_places_beside = setting;
+        app.show_places(PlacesKind::Usages, "run".into(), items.to_vec());
+        let parts = crate::app::workspace::picker::picker_parts(&app, app.layout.picker);
+        let row = parts.row(1, app.overlays.picker.scroll);
+        app.pointer.modifiers = modifiers;
+        click(&mut app, (row.x + 12.0, row.y + row.h / 2.0));
+        app.pointer.modifiers = plain;
+
+        assert_eq!(active_name(&app), "second.rs");
+        let panes = &app.editor.panes;
+        assert_eq!(panes.is_split(), beside, "{setting:?} {modifiers:?}");
+        assert_eq!(panes.focused != origin, beside);
+        app.close_tab(app.editor.active.unwrap());
+    }
 }

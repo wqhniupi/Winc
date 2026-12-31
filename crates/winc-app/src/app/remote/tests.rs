@@ -1,5 +1,30 @@
 use super::*;
 
+#[test]
+fn ssh_warnings_take_precedence_over_the_final_authentication_error() {
+    let denied = "user@host: Permission denied (publickey).";
+    let warning = format!(
+        "@@@@@@@@@@@@@@@@@@\r\n@ WARNING: UNPROTECTED PRIVATE KEY FILE! @\r\n@@@@@@@@@@@@@@@@@@\r\n{denied}"
+    );
+    assert_eq!(
+        connection_summary(&warning),
+        t!("workspace-remote-key-permissions")
+    );
+    assert_eq!(
+        connection_summary(denied),
+        t!("workspace-remote-publickey-failed")
+    );
+    assert_eq!(
+        connection_summary(
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed."
+        ),
+        t!("workspace-remote-host-key-changed")
+    );
+    let other = "user@host: Connection closed";
+    assert!(login_error(denied).is_some());
+    assert!(login_error(other).is_none());
+}
+
 /// 同一台主机的连接共用一把锁，逐个进行；不同主机互不相干。
 #[test]
 fn connections_to_one_host_take_turns() {
@@ -169,6 +194,8 @@ Host -oProxyCommand=x a;b
 #[ignore = "需要一台可以免输入登录的主机"]
 fn over_ssh() {
     let target = Target::new(&std::env::var("WINC_TEST_SSH_TARGET").unwrap()).unwrap();
+    let progress: programs::Progress = Arc::new(|_| {});
+    let failed = Arc::default();
     let visit = |folder| {
         open(
             &target,
@@ -178,6 +205,8 @@ fn over_ssh() {
             None,
             &remote::Abort::default(),
             &|_| {},
+            &progress,
+            &failed,
         )
     };
     let home = visit("~").unwrap().into_folder();
@@ -242,4 +271,44 @@ fn over_ssh() {
         assert_eq!(mode & 0o077, 0, "{name}");
     }
     remote::disconnect(&target);
+}
+
+#[test]
+fn cancelled_connection_cannot_prompt_or_update_the_next_host() {
+    let mut app = App::for_test(Default::default(), Default::default());
+    app.remote.connecting = Target::new("devbox");
+    app.remote.abort = Some(remote::Abort::default());
+    let (updates, questions) = app.remote.begin_attempt();
+    app.pin_notice(NoticeKey::Connect, "devbox", NoticeAction::CancelConnect);
+    assert!(updates.record(Stage::Fetching, Some(1)));
+    assert!(!updates.record(Stage::Fetching, Some(41)));
+    app.remote_stage_changed();
+    assert_eq!(app.remote.progress, Some((Stage::Fetching, Some(41))));
+
+    // 取消时还有尚未显示的密码请求。它不能在下一次连接中出现。
+    let (reply, answers) = channel();
+    questions
+        .send(Question {
+            prompt: crate::askpass::Prompt::SshPassword {
+                account: "me".into(),
+                host: "devbox".into(),
+            },
+            reply,
+            remember: None,
+        })
+        .unwrap();
+    app.cancel_remote();
+    app.remote_open(Target::new("other").unwrap(), String::new(), After::Browse);
+    assert!(!app.notices.shows(NoticeKey::Connect));
+    assert_eq!(
+        answers.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+
+    app.remote.connecting = Target::new("other");
+    let (next, _) = app.remote.begin_attempt();
+    next.record(Stage::Checking, None);
+    updates.record(Stage::Starting, None);
+    app.remote_stage_changed();
+    assert_eq!(app.remote.progress, Some((Stage::Checking, None)));
 }

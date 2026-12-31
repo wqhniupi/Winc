@@ -167,7 +167,10 @@ impl App {
         if !sel.is_empty() && !extend {
             return false;
         }
+        // `\r\n` 是一个换行，右移时整个越过，不停在两个字符之间。
+        let crlf = || rope.char(sel.head) == '\r' && rope.get_char(sel.head + 1) == Some('\n');
         let next = match right {
+            true if sel.head < chars && crlf() => sel.head + 2,
             true if sel.head < chars => sel.head + 1,
             false if sel.head > 0 => sel.head - 1,
             _ => return false,
@@ -445,17 +448,17 @@ impl App {
     }
 
     /// 将光标向下（`down`）或向上移动一个显示行，或 `by` 逻辑像素；移出第一行、最后一行时
-    /// 移到文档的开头、末尾。
-    pub(super) fn live_vertical(&mut self, down: bool, by: Option<f32>) {
+    /// 移到文档的开头、末尾。无法取得排版或光标坐标时返回 `false`，交由普通编辑逻辑处理。
+    pub(super) fn live_vertical(&mut self, down: bool, by: Option<f32>) -> bool {
         let extend = self.pointer.modifiers.shift_key();
         let Some(source) = self.live_caret_source() else {
-            return;
+            return false;
         };
         let Some(laid) = self.preview.markdown.layout.as_ref() else {
-            return;
+            return false;
         };
         let Some((x, y, h)) = laid.caret_point(source) else {
-            return;
+            return false;
         };
         let head = self.editor.active().map_or(0, |d| d.selection.head);
         let goal = match self.preview.markdown.goal {
@@ -496,14 +499,14 @@ impl App {
         }
         // 文档以代码块、表格、分隔线等结束：再向下时在其后另起一段，光标有处可去。
         if moved.is_none() && down && !extend && self.live_append_paragraph() {
-            return;
+            return true;
         }
         // 仍在原来的行上（已是第一行或最后一行）时，移到文档的开头或末尾。
         let Some(doc) = self.editor.active_mut() else {
-            return;
+            return false;
         };
         let Some(rope) = doc.text().rope() else {
-            return;
+            return false;
         };
         let pos = match moved {
             Some(s) => rope.byte_to_char(s.min(rope.len_bytes())),
@@ -521,6 +524,7 @@ impl App {
         self.start_live_editing();
         self.reset_blink();
         self.request_redraw();
+        true
     }
 
     /// 处理可编辑预览上的鼠标按下：将文档的光标放到点中的字上；双击选中一个词，三击选中

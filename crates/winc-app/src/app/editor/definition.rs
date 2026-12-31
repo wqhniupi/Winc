@@ -1,7 +1,7 @@
 //! 转到定义（`F12`、`⌘` 单击、右键菜单）和查找引用（`⇧F12`）。
 //!
 //! 文本查找作为语言服务器的回退：定义按常见的声明写法在文本中查找（见 `winc_editor::definition`），
-//! 先查当前文件，没有再在后台搜索整个项目；查找引用是全字匹配、区分大小写的全局搜索。
+//! 先查当前文件，没有再在后台搜索整个项目；仅在没有引用查询能力时按名字做全字匹配。
 //! 光标原本就在定义上时，转到定义改为列出该名字的用法：局部变量只在当前文件中找，
 //! 其余在项目中全字搜索后，再在后台按词法分析剔除注释、字符串、
 //! 无关语言和其他同名定义中的命中（见 `winc_editor::usages`）。
@@ -14,13 +14,23 @@ use ropey::Rope;
 use winc_core::movement;
 use winc_editor::definition::{self, Finder, Kind};
 use winc_editor::usages::{self, Filter};
-use winc_editor::{FileResult, MAX_SEARCH_THREADS, ProjectSearch, Query};
+use winc_editor::{FileResult, LARGE_FILE, MAX_SEARCH_THREADS, ProjectSearch, Query};
 use winc_i18n::t;
 use winc_syntax::{Language, Token};
 
 use super::*;
 use crate::app::lsp::LspSource;
-use crate::layout::SidebarView;
+use winc_layout::SidebarView;
+
+/// 后台查找的位置。源文档、标签或所在窗格发生变化时，旧结果不再适用。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) struct NavigationPoint {
+    pane: winc_editor::panes::PaneId,
+    tab: DocumentId,
+    pub document: DocumentId,
+    revision: u64,
+    selection: winc_core::Selection,
+}
 
 /// 协议位置及其来源，打开目标文档后按约定的编码换算为字符偏移。
 #[derive(Debug, Clone)]
@@ -69,6 +79,8 @@ pub enum PlacesKind {
     TypeDefinitions,
     /// 一个名字的多处用法（在定义上转到定义时）。
     Usages,
+    /// 语言服务器给出的调用层级。
+    Calls,
     /// 整个工作区的书签。
     Bookmarks,
     /// 近期跳转历史记录（类似 IDEA Recent Locations）。
@@ -87,6 +99,7 @@ impl PlacesKind {
             PlacesKind::Declarations => t!("editor-places-declarations"),
             PlacesKind::TypeDefinitions => t!("editor-places-type-definitions"),
             PlacesKind::Usages => t!("editor-places-usages"),
+            PlacesKind::Calls => t!("editor-call-hierarchy"),
             PlacesKind::Bookmarks => t!("editor-places-bookmarks"),
             PlacesKind::JumpHistory => t!("editor-places-jump-history"),
             PlacesKind::Search => t!("workspace-search-dock-tab"),
@@ -103,7 +116,9 @@ impl PlacesKind {
             PlacesKind::TypeDefinitions => t!("editor-places-type-definitions-count", count = n),
             PlacesKind::Usages => t!("editor-places-usages-count", count = n),
             PlacesKind::Bookmarks => t!("editor-places-bookmarks-count", count = n),
-            PlacesKind::JumpHistory => t!("editor-places-jump-history-count", count = n),
+            PlacesKind::JumpHistory | PlacesKind::Calls => {
+                t!("editor-places-location-count", count = n)
+            }
             PlacesKind::Search => t!("editor-places-search-count", count = n),
         }
     }
@@ -123,8 +138,8 @@ pub struct Places {
     /// 浮窗挂在当前文档的哪个位置（字符偏移）：光标所在名字的开头，浮窗出现在这一行的下方
     /// （放不下时在上方），与它左对齐。
     pub anchor: usize,
-    /// 全部条目中最宽的「文件名 + 行号」：（界面字号、小字号、宽度），见 [`Places::widest_label`]。
-    widest_label: std::cell::Cell<Option<(f32, f32, f32)>>,
+    /// 选中条目后是否在旁边窗格打开。
+    pub beside: bool,
 }
 
 impl Places {
@@ -136,7 +151,7 @@ impl Places {
             items,
             origin: String::new(),
             anchor: 0,
-            widest_label: Default::default(),
+            beside: false,
         }
     }
 
@@ -151,23 +166,6 @@ impl Places {
     /// 换成条目 `items`，其余（种类、名字、来源）不变。
     pub fn set_items(&mut self, items: Vec<Place>) {
         self.items = items;
-        self.widest_label = Default::default();
-    }
-
-    /// 返回全部条目中最宽的「文件名 + 行号」的宽度（逻辑像素），由 `measure` 量出。
-    ///
-    /// 这一栏的宽度只取决于条目和字号（`sizes`：界面字号、小字号），条目在浮窗打开期间不变，
-    /// 所以量一次记下来，字号变了才重新量；否则浮窗每画一帧（淡入、筛选文字的光标闪烁）都要把
-    /// 成千上万个用法量一遍。
-    pub fn widest_label(&self, sizes: (f32, f32), measure: impl FnOnce(&[Place]) -> f32) -> f32 {
-        match self.widest_label.get() {
-            Some((ui, small, width)) if (ui, small) == sizes => width,
-            _ => {
-                let width = measure(&self.items);
-                self.widest_label.set(Some((sizes.0, sizes.1, width)));
-                width
-            }
-        }
     }
 }
 
@@ -203,28 +201,39 @@ pub struct DefinitionSearch {
     /// 搜索的根目录和条件（由 `start_place_search` 填入）；在项目里找不到定义时用它们再到依赖
     /// 目录里找一遍。
     scope: Option<(PathBuf, Query)>,
+    /// 找到定义后是否在旁边窗格打开。
+    beside: bool,
     /// 是否已经在依赖目录里找过（见 [`App::search_dependencies`]）。
     in_dependencies: bool,
     /// 在依赖目录里找到这一刻还没找完时，提示正在查找；提示过以后为 `None`。
     hint_due: Option<Instant>,
     /// 是否提示过正在依赖目录中查找：找完时收起这条提示。
     hinted: bool,
-    /// 发起查找时的文档和光标位置（由 `start_place_search` 填入）。
+    /// 发起查找时的文档、版本和选区（由 `start_place_search` 填入）。
     ///
     /// 搜索结束时用户已经换了标签或挪了光标，就不再弹浮窗、提示或跳转：
     /// 把结果放到其他位置只会打断用户。
-    origin: Option<(DocumentId, usize)>,
+    origin: Option<NavigationPoint>,
 }
 
 impl App {
+    /// 差异中取实际编辑的源文档，与临时切入源文档发起查询时的位置一致。
+    pub(in crate::app) fn navigation_here(&self) -> Option<NavigationPoint> {
+        let active = self.editor.active()?;
+        let doc = self.diff_navigation_doc().unwrap_or(active);
+        Some(NavigationPoint {
+            pane: self.editor.panes.focused,
+            tab: self.diff.navigation_tab.unwrap_or(active.id),
+            document: doc.id,
+            revision: doc.revision,
+            selection: doc.selection,
+        })
+    }
+
     /// 返回预览文字内的着色范围，按原文中的起点换算。
     pub(crate) fn place_highlight(&self, place: &Place) -> Vec<Token> {
         let mut tokens = Vec::new();
-        let open = self
-            .editor
-            .documents
-            .iter()
-            .find(|d| d.path.as_ref() == Some(&place.path));
+        let open = self.result_document(&place.path);
         let indent = match open {
             Some(doc)
                 if place.line < doc.text().line_count()
@@ -238,8 +247,7 @@ impl App {
                     row.indent
                 }
                 None => {
-                    let name = winc_editor::display_name(&place.path);
-                    let language = self.editor.detect_language(&name);
+                    let language = self.editor.detect_language(&place.path);
                     return winc_syntax::highlight_block(language, &place.preview)
                         .into_iter()
                         .next()
@@ -310,16 +318,35 @@ impl App {
     ///
     /// 在差异中时按光标所在的一侧查找（见 [`App::navigate_in_diff`]）。
     pub(in crate::app) fn go_to_definition(&mut self) {
-        if self.navigate_in_diff(false) {
+        if self.code_box_definition() || self.navigate_in_diff(false) {
             return;
         }
-        if !self.lsp_navigate(false) {
+        if !self.lsp_definition(false) {
             self.text_definition();
+        }
+    }
+
+    /// 在旁边窗格转到光标所在名字的定义（`⌘⌥` / `Ctrl+Alt` 单击，或绑定快捷键）。
+    ///
+    /// 原窗格的光标、滚动与标签保持不变；已分栏时在下一个窗格打开，未分栏时向右拆分。
+    pub(in crate::app) fn go_to_definition_beside(&mut self) {
+        if !self.lsp_definition(true) {
+            self.text_definition_beside();
         }
     }
 
     /// 按语言的声明写法查找定义。
     pub(in crate::app) fn text_definition(&mut self) {
+        self.text_definition_in(false);
+    }
+
+    /// 按语言的声明写法查找定义并在旁边窗格打开。
+    pub(in crate::app) fn text_definition_beside(&mut self) {
+        self.text_definition_in(true);
+    }
+
+    /// 按语言的声明写法查找定义；`beside` 为真时在旁边窗格打开结果。
+    fn text_definition_in(&mut self, beside: bool) {
         let Some(name) = self.name_at_caret() else {
             return;
         };
@@ -327,14 +354,13 @@ impl App {
             return;
         };
         let language = doc.highlighter.language();
-        let ignore_case = Filter::ignores_case(&name, language);
-        let (Some(local), Some(filter)) = (
-            Finder::new(&name, true, ignore_case),
-            Filter::new(&name, language),
-        ) else {
+        let Some((local, filter)) =
+            Filter::for_definition(&name, language, doc.text().rope(), doc.selection.head)
+        else {
             return;
         };
         let filter = filter.with_file_types(self.editor.file_associations());
+        let doc_id = doc.id;
         let caret = doc.selection.head;
         let (caret_line, caret_col) = doc.text().pos_to_line_col(caret);
         let path = doc.path.clone();
@@ -396,13 +422,23 @@ impl App {
         if let Some((line, col)) = nearest
             && receiver.is_none()
         {
-            self.jump_to(line, col, len);
+            if beside {
+                let from_pane = self.editor.panes.focused;
+                self.in_side_pane(|app| {
+                    if let Some(index) = app.editor.adopt_tab(doc_id, from_pane) {
+                        app.activate_tab(index);
+                    }
+                    app.jump_to(line, col, len);
+                });
+            } else {
+                self.jump_to(line, col, len);
+            }
             return;
         }
 
         let at_caret = !here.is_empty();
         let from = path.unwrap_or_default();
-        self.search_definition((name, filter), from, at_caret, receiver);
+        self.search_definition((name, filter), from, at_caret, receiver, beside);
     }
 
     /// 在项目中查找名字 `name` 的定义，不看当前文件（差异中只读的一侧没有对应的文档）；
@@ -412,7 +448,7 @@ impl App {
         let Some(filter) = Filter::new(&name, language).map(|f| f.with_file_types(types)) else {
             return;
         };
-        self.search_definition((name, filter), PathBuf::new(), false, None);
+        self.search_definition((name, filter), PathBuf::new(), false, None, false);
     }
 
     /// 在项目中后台查找名字 `name`（判断器 `filter`）的定义：`from` 是发起查找的
@@ -424,11 +460,13 @@ impl App {
         from: PathBuf,
         at_caret: bool,
         receiver: Option<(String, Option<Place>)>,
+        beside: bool,
     ) {
         let Some(root) = self.editor.root().map(Path::to_path_buf) else {
             return self.no_definition(&name, at_caret);
         };
-        let query = definition::query(&name, filter.ignore_case());
+        let mut query = definition::query(&name, filter.ignore_case());
+        query.include = filter.include_glob();
         let search = DefinitionSearch {
             engine: ProjectSearch::default(),
             name,
@@ -440,6 +478,7 @@ impl App {
             receiver,
             origin: None,
             scope: None,
+            beside,
             in_dependencies: false,
             hint_due: None,
             hinted: false,
@@ -464,22 +503,24 @@ impl App {
         };
         let language = doc.highlighter.language();
         let scope = usages::function_scope(text, language, &blocks, line);
-        let found: Vec<(usize, usize)> = filter
-            .occurrences(text)
-            .into_iter()
-            .filter(|&(at, _)| scope.is_none_or(|(start, end)| (start..=end).contains(&at)))
-            .collect();
+        let found = filter.occurrences(text, scope);
         let keep = filter.usages(language, text, &found);
         let path = doc.path.clone().unwrap_or_default();
         let relative = self.relative_name();
         let name_len = filter.name_len();
-        let mut items: Vec<Place> = found
-            .into_iter()
-            .zip(keep)
-            .filter(|&((at, _), keep)| keep && at != line)
-            .map(|((at, col), _)| local_place(&path, &relative, text, at, col, name_len))
-            .collect();
-        merge_lines(&mut items);
+        // 同一行的几处合并成一项，预览只取一次。
+        let mut items: Vec<Place> = Vec::new();
+        let kept = found.into_iter().zip(keep);
+        for ((at, col), _) in kept.filter(|&((at, _), keep)| keep && at != line) {
+            if let Some(last) = items.last_mut().filter(|last| last.line == at)
+                && let (Some(first), Some(mark)) = (last.col, last.marks.first())
+            {
+                let start = mark.start + (col - first);
+                last.marks.push(start..start + name_len);
+            } else {
+                items.push(local_place(&path, &relative, text, at, col, name_len));
+            }
+        }
         let name = filter.name();
         match items.len() {
             0 => self.hint_at_name(t!("editor-usages-not-found", name = name.as_str())),
@@ -516,6 +557,7 @@ impl App {
             text: name.clone(),
             case_sensitive: !filter.ignore_case(),
             whole_word: true,
+            include: filter.include_glob(),
             ..Query::default()
         };
         let search = DefinitionSearch {
@@ -529,6 +571,7 @@ impl App {
             receiver: None,
             origin: None,
             scope: None,
+            beside: false,
             in_dependencies: false,
             hint_due: None,
             hinted: false,
@@ -644,7 +687,7 @@ impl App {
                         line: m.line,
                         col: usages.map(|_| m.cols.start),
                         protocol_range: None,
-                        preview: m.preview.clone(),
+                        preview: winc_search::display_preview(&m.preview).into_owned(),
                         marks: name_in_preview(&m.preview, m.highlight.clone(), &name)
                             .into_iter()
                             .collect(),
@@ -703,9 +746,10 @@ impl App {
                 return self.search_dependencies(search);
             }
             (0, None) => self.no_definition(&name, search.at_caret),
+            (1, _) if search.beside => self.open_place_beside(&items[0], &name),
             (1, _) => self.open_place(&items[0], &name),
             (_, Some(_)) => self.show_places(PlacesKind::Usages, name, items),
-            (_, None) => self.show_places(PlacesKind::Definitions, name, items),
+            (_, None) => self.show_places_in(PlacesKind::Definitions, name, items, search.beside),
         }
         self.request_redraw();
     }
@@ -750,10 +794,24 @@ impl App {
         });
     }
 
+    /// 在旁边窗格打开 `place` 所在的文件并选中其中的名字 `name`。
+    pub(in crate::app) fn open_place_beside(&mut self, place: &Place, name: &str) {
+        // 未命名文档中的一处只属于当前窗格的这个标签。
+        if place.path.as_os_str().is_empty() {
+            return self.open_place(place, name);
+        }
+        self.in_side_pane(|app| app.open_place(place, name));
+    }
+
     /// 打开 `place` 所在的文件，并选中其中的名字 `name`；服务器给出的范围跨行时只放光标。
     ///
-    /// 当前是差异、`place` 在其右侧的文件中时，光标移到该处，差异随之滚动，不离开差异。
+    /// 当前是差异、`place` 在其右侧的文件中时，光标移到该处，差异随之滚动，不离开差异。`place`
+    /// 没有路径时位于当前的未命名文档中，直接跳转。
     pub(in crate::app) fn open_place(&mut self, place: &Place, name: &str) {
+        if place.path.as_os_str().is_empty() && place.protocol_range.is_none() {
+            self.jump_to(place.line, place.col.unwrap_or(0), name.chars().count());
+            return;
+        }
         if self.diff_shows(&place.path) {
             let (here, name) = (place.clone(), name.to_owned());
             let moved = self
@@ -833,6 +891,17 @@ impl App {
         name: String,
         items: Vec<Place>,
     ) {
+        self.show_places_in(kind, name, items, false);
+    }
+
+    /// 同 [`Self::show_places`]，`beside` 为真时选中条目在旁边窗格打开。
+    pub(in crate::app) fn show_places_in(
+        &mut self,
+        kind: PlacesKind,
+        name: String,
+        items: Vec<Place>,
+        beside: bool,
+    ) {
         let Some(doc) = self.editor.active() else {
             return;
         };
@@ -843,27 +912,19 @@ impl App {
         let origin = self.relative_name();
         self.finish_name_input();
         self.overlays.picker.places_out = None;
+        self.overlays.picker.preview = Default::default();
         self.jumps.name_hint = None;
         self.overlays.picker.places_wheel = 0.0;
         self.overlays.picker.places_in = self.clock(POPUP_IN);
-        self.overlays.picker.branch_rows = None;
-        self.overlays.picker.location_rows = None;
-        self.overlays.picker.folders = false;
-        self.overlays.picker.recent_files = false;
-        self.overlays.picker.languages = false;
-        self.overlays.picker.wsl_distros = false;
-        self.overlays.picker.snippets = false;
-        self.overlays.picker.python = None;
-        self.overlays.picker.notices = false;
-        self.overlays.picker.vim_list = None;
-        self.overlays.picker.remote = None;
-        self.overlays.picker.places = Some(Places {
+        self.overlays.picker.log_choices = None;
+        self.overlays.picker.tab_windows = None;
+        self.overlays.picker.mode = crate::app::workspace::picker::PickerMode::Places(Places {
             kind,
             name,
             items,
             origin,
             anchor,
-            widest_label: Default::default(),
+            beside,
         });
         self.overlays.picker.open = true;
         self.overlays.picker.doc = self.editor.active().map(|d| d.id);
@@ -876,8 +937,10 @@ impl App {
 
     /// 按输入框的文字筛选列表：路径或所在行的内容包含输入的文字（不区分大小写）即保留。
     pub(in crate::app) fn places_refresh(&mut self) {
+        // 筛选或移除后，可见行与书签的对应关系已改变，不能继续使用上一帧的按钮。
+        self.hits.picker_parts.clear();
         let query = self.overlays.picker.input.text().trim().to_lowercase();
-        let Some(places) = &self.overlays.picker.places else {
+        let Some(places) = self.overlays.picker.places() else {
             return;
         };
         self.overlays.picker.hits = places
@@ -893,13 +956,26 @@ impl App {
             .collect();
     }
 
-    /// 处理列表中的回车：关闭面板并跳转到所选的一处。
+    /// 单击位置浮窗中的结果时是否默认在旁边窗格打开。
+    pub(in crate::app) fn places_open_beside_on_click(&self) -> bool {
+        self.config.open_places_beside == Some(true)
+    }
+
+    /// 单击或按回车确认选中项，关闭浮窗并跳转到所选位置。
     pub(in crate::app) fn places_accept(&mut self) {
         let Some(&i) = self.overlays.picker.hits.get(self.overlays.picker.selected) else {
             return;
         };
         // 所选的一项不存在时面板保持打开，列表也留在原处。
-        let Some(mut places) = self.overlays.picker.places.take_if(|p| i < p.items.len()) else {
+        if self
+            .overlays
+            .picker
+            .places()
+            .is_none_or(|p| i >= p.items.len())
+        {
+            return;
+        }
+        let Some(mut places) = self.overlays.picker.take_places() else {
             return;
         };
         let place = places.items.swap_remove(i);
@@ -912,32 +988,19 @@ impl App {
             || (places.kind == PlacesKind::JumpHistory && place.path.as_os_str().is_empty())
         {
             self.open_bookmark(first, &place.path, place.line);
+        } else if places.beside || self.pointer.modifiers.alt_key() {
+            self.open_place_beside(&place, &places.name);
         } else {
             self.open_place(&place, &places.name);
         }
     }
 
-    /// 查找引用（`⇧F12`）：对光标所在的名字做全字匹配、区分大小写的全局搜索。
-    ///
-    /// 结果显示在侧栏的搜索面板中。没有打开目录时在状态栏提示。
-    ///
-    /// 在差异中时按光标所在的一侧查找（见 [`App::navigate_in_diff`]）。
+    /// 优先查询语义引用。当前文档没有相应的语言服务时，按名字做全字匹配。
     pub(in crate::app) fn find_references(&mut self) {
-        if self.navigate_in_diff(true) {
-            return;
-        }
-        if !self.lsp_navigate(true) {
-            self.text_references();
-        }
-    }
-
-    /// 在侧栏中查找全字匹配。
-    pub(in crate::app) fn text_references(&mut self) {
-        if self.editor.workspace.is_none() {
-            self.flash(t!("editor-open-folder-first"));
-            return;
-        }
-        if let Some(name) = self.name_at_caret() {
+        if !self.navigate_in_diff(true)
+            && !self.lsp_references()
+            && let Some(name) = self.name_at_caret()
+        {
             self.references_of(&name);
         }
     }
@@ -948,6 +1011,11 @@ impl App {
             self.flash(t!("editor-open-folder-first"));
             return;
         }
+        self.panels.global.saved_options.get_or_insert((
+            self.panels.global.case_sensitive,
+            self.panels.global.whole_word,
+            self.panels.global.regex,
+        ));
         self.panels.global.case_sensitive = true;
         self.panels.global.whole_word = true;
         self.panels.global.regex = false;
@@ -967,41 +1035,84 @@ impl App {
 /// 逐个文件剔除不算数的命中（见 [`Filter::usages`]、[`Filter::definitions`]），返回剩下的结果；
 /// `usages` 为真时找的是用法，否则是定义。
 ///
-/// 每个文件都要读入并做词法分析，常见的名字可能命中数千个文件，因此多个线程并行处理；线程数上限
-/// 与项目搜索相同。结果的顺序不变。
+/// 读盘之前先按语言相关性收敛：查找用法直接剔除已知无关语言的文件；查找定义时若有相关语言文件
+/// 命中，先只过滤相关文件，确有结果时不再读取和词法分析其余无关文件。结果的顺序不变。
 fn filter_results(
     filter: &Filter,
     usages: bool,
     mut results: Vec<FileResult>,
     dirty: &HashMap<PathBuf, Rope>,
 ) -> Vec<FileResult> {
+    if usages {
+        results.retain(|file| file.path.extension().is_none() || filter.is_related(&file.path));
+        filter_files(filter, true, &mut results, dirty);
+        return results;
+    }
+    let (mut related, mut other): (Vec<_>, Vec<_>) = results
+        .into_iter()
+        .partition(|file| filter.is_related(&file.path));
+    filter_files(filter, false, &mut related, dirty);
+    if !related.is_empty() {
+        return related;
+    }
+    filter_files(filter, false, &mut other, dirty);
+    other
+}
+
+/// 按文件并行过滤 `results`，移除不再有匹配的文件。
+fn filter_files(
+    filter: &Filter,
+    usages: bool,
+    results: &mut Vec<FileResult>,
+    dirty: &HashMap<PathBuf, Rope>,
+) {
+    if results.is_empty() {
+        return;
+    }
     let threads = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
         .min(MAX_SEARCH_THREADS);
-    let files = Mutex::new(results.iter_mut());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                // 先取出下一个文件、放开锁，再处理：写在 `while let` 的条件里时，锁要到循环体
-                // 结束才放开，各线程只能轮流工作。
-                loop {
-                    let next = files.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let Some(file) = next else {
-                        break;
-                    };
-                    filter_file(filter, usages, file, dirty);
-                }
-            });
-        }
+    for_each_file(results.iter_mut(), threads, |file| {
+        filter_file(filter, usages, file, dirty);
     });
     results.retain(|file| !file.matches.is_empty());
-    results
+}
+
+/// 由调用线程和帮手线程分担逐文件的工作，最多 `limit` 个文件同时进行。
+pub(in crate::app) fn for_each_file<T>(
+    files: impl ExactSizeIterator<Item = T> + Send,
+    limit: usize,
+    work: impl Fn(T) + Sync,
+) {
+    let threads = limit.min(files.len());
+    if threads <= 1 {
+        return files.for_each(work);
+    }
+    let files = Mutex::new(files);
+    let run = || loop {
+        // 取出文件后先放开锁，再处理，避免等待一次读取时阻塞其他线程。
+        let next = files.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some(file) = next else { break };
+        work(file);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // 线程资源不足时，调用线程和已启动的线程仍会完成全部文件。
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, run)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run();
+    });
 }
 
 /// 剔除一个文件中不算数的命中。
 ///
-/// 有未保存修改的文件按 `dirty` 中的内容判断，其余从磁盘读取并识别编码，与项目搜索相同；读不到
-/// 的文件保留全部命中。
+/// 有未保存修改的文件按 `dirty` 中的内容判断，其余先检查大小再从磁盘读取并识别编码；超过
+/// [`LARGE_FILE`] 的超大文件不整份读入内存（无关语言直接丢弃，相关语言保留粗筛结果）。
 fn filter_file(
     filter: &Filter,
     usages: bool,
@@ -1010,10 +1121,18 @@ fn filter_file(
 ) {
     let text = match dirty.get(&file.path) {
         Some(rope) => rope.clone(),
-        None => match winc_backend::fs::read(&file.path) {
-            Ok(bytes) => Rope::from_str(&winc_editor::encoding::decode_unknown(&bytes).0),
-            Err(_) => return,
-        },
+        None => {
+            if winc_backend::fs::metadata(&file.path).is_ok_and(|meta| meta.len > LARGE_FILE) {
+                if usages || !filter.is_related(&file.path) {
+                    file.matches.clear();
+                }
+                return;
+            }
+            match winc_backend::fs::read(&file.path) {
+                Ok(bytes) => Rope::from_str(&winc_editor::encoding::decode_unknown(&bytes).0),
+                Err(_) => return,
+            }
+        }
     };
     let language = filter.language_of(&file.path, &text);
     let positions: Vec<(usize, usize)> = file

@@ -29,16 +29,26 @@ impl App {
         bar: ButtonLocation,
         index: usize,
     ) -> Result<Shown, Hidden> {
-        if self.plugin_button_document().is_none() {
+        let sidebar = bar == ButtonLocation::Sidebar;
+        let git_commit = bar == ButtonLocation::GitCommit;
+        let git = if git_commit {
+            Some(self.git_commit_target().ok_or(Hidden::NoRepository)?)
+        } else {
+            None
+        };
+        if !sidebar && !git_commit && self.plugin_button_document().is_none() {
             return Err(Hidden::NoDocument);
         }
-        let at = PluginTarget::Active;
+        let at = match &git {
+            Some(git) => PluginTarget::Git(git),
+            None => PluginTarget::Active,
+        };
         let input = self.interface_input(at, self.plugin_command_context_at(at).platform());
         if let Some(hidden) = self.plugin_entry_hidden(entry, &input, at) {
             return Err(hidden);
         }
         let status = bar == ButtonLocation::StatusBar;
-        if !status && self.showing_background_pane() {
+        if !status && !sidebar && !git_commit && self.showing_background_pane() {
             return Err(Hidden::OtherPane);
         }
         let visible = self.visible_plugin_buttons(bar).iter();
@@ -47,6 +57,12 @@ impl App {
         }
         if status && !self.status_bar_shown() {
             return Err(Hidden::StatusBarOff);
+        }
+        if sidebar && !self.file_tree_shown() {
+            return Err(Hidden::SidebarOff);
+        }
+        if git_commit && !self.commit_shown() {
+            return Err(Hidden::GitCommitOff);
         }
         if (self.plugin_button_rects(bar).iter()).any(|&(_, placed)| placed == index) {
             return Ok(Shown::Bar);

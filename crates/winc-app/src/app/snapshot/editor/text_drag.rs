@@ -2,7 +2,7 @@
 //! 选区之内不改动，以及关闭设置后按拖选处理。
 
 use super::*;
-use crate::keymap::Action;
+use winc_keymap::Action;
 
 const SAMPLE: &str = "let alpha = 1;\nlet beta = 2;\n";
 
@@ -129,6 +129,12 @@ fn holding_shift_alt_during_a_drag_switches_between_columns_and_a_plain_selectio
 
     app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
     app.text_drag_modifiers_changed();
+    if cfg!(target_os = "macos") {
+        assert_eq!(selected(&app), plain);
+        let moved = over(&app, 0, 4);
+        app.on_mouse_move(moved.0, moved.1);
+        app.on_mouse_move(end.0, end.1);
+    }
     assert_eq!(app.editor.active().unwrap().selections().0.len(), 2);
 
     app.pointer.modifiers = ModifiersState::empty();
@@ -136,5 +142,27 @@ fn holding_shift_alt_during_a_drag_switches_between_columns_and_a_plain_selectio
     assert!(!app.editor.active().unwrap().has_cursors());
     assert_eq!(selected(&app), plain);
     app.on_mouse_up(MouseButton::Left);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 按住 `⌥` 连击：双击把词、三击把整行加入选区，原来的光标不变。
+#[test]
+fn alt_double_click_adds_the_word_as_a_selection() {
+    let (mut app, dir) = drag_app("text-drag-alt-double", false);
+    app.editor.active_mut().unwrap().selection = Selection::point(0);
+    app.pointer.last_click = None;
+    app.pointer.modifiers = winit::keyboard::ModifiersState::ALT;
+    let at = over(&app, 1, 1);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        app.on_mouse_move(at.0, at.1);
+        app.on_mouse_down(MouseButton::Left);
+        app.on_mouse_up(MouseButton::Left);
+        let doc = app.editor.active().unwrap();
+        let all = doc.selections().0;
+        let texts = all.iter().map(|s| doc.text().substring(s.from(), s.to()));
+        seen.push(texts.collect::<Vec<_>>());
+    }
+    assert_eq!(seen, [["", ""], ["", "let"], ["", "let beta = 2;\n"]]);
     let _ = std::fs::remove_dir_all(&dir);
 }

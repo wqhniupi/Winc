@@ -1,18 +1,36 @@
-//! 详情栏：选中和复制文字、改动的文件（提示、菜单、打开）。
+//! 详情栏：选中和复制文字、改动的文件（提示、菜单、打开），以及底部「提交信息」抽屉。
 
 use super::*;
 use crate::app::git::commit::{NaturalName, only_subdir};
 use std::collections::BTreeMap;
 
+/// 详情栏底部「提交信息」抽屉的上下留白（逻辑像素）。
+const INFO_DRAWER_PAD: f32 = 2.0;
+/// 详情栏底部「提交信息」抽屉标题行的高度（逻辑像素）。
+pub(crate) const INFO_DRAWER_HEADER: f32 = 24.0;
+/// 抽屉标题行离上沿分隔线的距离（逻辑像素）。
+pub(crate) const INFO_DRAWER_TOP: f32 = 1.0 + INFO_DRAWER_PAD;
+/// 抽屉收起时的总高度（逻辑像素）：分隔线、标题行与上下留白。
+pub(crate) const INFO_DRAWER_CLOSED: f32 = INFO_DRAWER_TOP + INFO_DRAWER_HEADER + INFO_DRAWER_PAD;
+/// 抽屉展开时可拖动到的最小高度（逻辑像素）。
+const INFO_DRAWER_MIN_OPEN: f32 = 110.0;
+/// 未手动调整高度时，抽屉默认高度的上限（逻辑像素）。
+const INFO_DRAWER_DEFAULT_MAX: f32 = 260.0;
+/// 抽屉展开或拖动时，上方文件列表至少保留的高度（逻辑像素）。
+const FILES_MIN_H: f32 = 64.0;
+
+/// 返回高度为 `body_h` 的详情区中，「提交信息」抽屉展开时允许的高度范围 `(min_open, max_open)`。
+fn commit_info_bounds(body_h: f32) -> (f32, f32) {
+    let closed = INFO_DRAWER_CLOSED.min(body_h);
+    let max_open = (body_h - FILES_MIN_H).max(closed).min(body_h);
+    let min_open = INFO_DRAWER_MIN_OPEN.min(max_open);
+    (min_open, max_open)
+}
+
 /// 文件 `file` 的完整路径（相对仓库根目录 `root`），改过名时写成「原来的 → 现在的」：截短的
 /// 文件行悬停时提示。
 pub(crate) fn file_tip(file: &CommitFile, root: &Path) -> String {
-    let rel = |p: &Path| {
-        p.strip_prefix(root)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .into_owned()
-    };
+    let rel = |p: &Path| winc_editor::display_path(p, Some(root));
     match &file.from {
         Some(from) => format!("{} → {}", rel(from), rel(&file.path)),
         None => rel(&file.path),
@@ -26,6 +44,7 @@ pub(crate) type FileRowsCache = Option<(RowsKey, Rc<[LogFileRow]>)>;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RowsKey {
     pub panel: bool,
+    pub root: Option<PathBuf>,
     pub id: String,
     pub len: usize,
     pub shape: RowsShape,
@@ -61,7 +80,8 @@ pub(crate) enum LogFileRow {
 pub(crate) enum RowName {
     Dir(String),
     File(PathBuf),
-    Ref(String),
+    Repository(Rc<PathBuf>),
+    Ref(Option<Rc<PathBuf>>, String),
 }
 
 impl LogFileRow {
@@ -382,6 +402,38 @@ impl App {
         count < 2
     }
 
+    /// 返回 (`x`, `y`) 处的 Git 日志详情链接地址。
+    pub(crate) fn log_link_at(&self, x: f32, y: f32) -> Option<&str> {
+        crate::app::hits::link_at(&self.hits.log_links, x, y)
+    }
+
+    /// 返回 (`x`, `y`) 处日志详情文本区的右键菜单目标（含链接打开/复制与选中或整段说明复制）。
+    pub(in crate::app) fn log_text_context_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<crate::app::input::context_menu::MenuTarget> {
+        if !self.log_active() || !self.log_parts().details.contains(x, y) {
+            return None;
+        }
+        let link = self.log_link_at(x, y).map(str::to_owned);
+        let selected = self.log_selected_text();
+        let message = self
+            .log_view()
+            .filter(|view| view.compare.is_none())
+            .and_then(|view| {
+                let selected_commit = view.selected.and_then(|i| view.commits.get(i))?;
+                view.details
+                    .as_ref()
+                    .filter(|d| d.matches(selected_commit))
+                    .and_then(|d| d.message.clone())
+                    .or_else(|| Some(selected_commit.subject.clone()))
+            });
+        let copy = selected.or(message);
+        (link.is_some() || copy.is_some())
+            .then_some(crate::app::input::context_menu::MenuTarget::CommitText { link, copy })
+    }
+
     /// 拖着选字时鼠标到了 `(x, y)`。
     pub(in crate::app) fn drag_log_text(&mut self, x: f32, y: f32) {
         if let (Some((anchor, _)), Some(head)) =
@@ -403,17 +455,7 @@ impl App {
 
     /// 详情（或比较）里第 `i` 个改动的文件。
     pub(crate) fn log_file(&self, i: usize) -> Option<&CommitFile> {
-        let view = self.log_view()?;
-        if let Some(compare) = &view.compare {
-            return compare.files.as_ref()?.get(i);
-        }
-        let oid = view.selected_oid()?;
-        view.details
-            .as_ref()
-            .filter(|d| d.oid == oid)?
-            .files
-            .as_ref()?
-            .get(i)
+        self.log_shown_files()?.get(i)
     }
 
     /// 详情里文件悬停提示的完整路径（相对仓库根目录）；改过名的写「旧路径 → 新路径」。
@@ -432,7 +474,7 @@ impl App {
         if !self.log_active() {
             return None;
         }
-        let LogTarget::File(i) = crate::layout::hit(&self.hits.log, x, y)? else {
+        let LogTarget::File(i) = winc_layout::hit(&self.hits.log, x, y)? else {
             return None;
         };
         let path = self.log_file(i)?.path.clone();
@@ -458,6 +500,7 @@ impl App {
             }
             MenuCommand::FileHistory => self.git_file_history(&path),
             MenuCommand::LogCompareWithLocal => self.compare_log_file_with_local(path),
+            MenuCommand::LogRestoreFile => self.restore_log_file(path),
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 self.copy_path(&path, command == MenuCommand::CopyRelativePath);
             }
@@ -474,14 +517,81 @@ impl App {
         self.request_redraw();
     }
 
+    /// Git 日志提交详情栏中的提交信息区是否展开。
+    pub(crate) fn log_commit_info_open(&self) -> bool {
+        self.state.log_commit_info.unwrap_or(true)
+    }
+
+    /// 详情栏「提交信息」抽屉露出的比例：收起时为 0，展开时为 1，开合动画途中在两者之间。
+    pub(crate) fn log_commit_info_shown(&self) -> f32 {
+        let open = f32::from(u8::from(self.log_commit_info_open()));
+        let motion = self.git.log.commit_info_motion;
+        motion.map_or(open, |(from, clock)| clock.between(from, open))
+    }
+
+    /// 将详情区 `area` 拆分为 `(文件列表区域, 提交信息抽屉区域, 提交信息正文滚动区)`。
+    pub(crate) fn log_details_split(&self, area: Rect) -> (Rect, Rect, Rect) {
+        let body = Rect::new(area.x, area.y, area.w, area.h.max(0.0));
+        let closed = INFO_DRAWER_CLOSED.min(body.h);
+        let (min_open, max_open) = commit_info_bounds(body.h);
+        let default_open = (body.h * 0.45)
+            .min(INFO_DRAWER_DEFAULT_MAX)
+            .clamp(min_open, max_open);
+        let open_h = self
+            .state
+            .log_commit_info_height
+            .map_or(default_open, |h| h.clamp(min_open, max_open));
+        let t = self.log_commit_info_shown();
+        let drawer_h = (closed + (open_h - closed) * t).round().min(body.h);
+        let files_area = Rect::new(body.x, body.y, body.w, (body.h - drawer_h).max(0.0));
+        let drawer_area = Rect::new(body.x, files_area.bottom(), body.w, drawer_h);
+        let content_top = drawer_area.y + INFO_DRAWER_CLOSED;
+        let info_content = Rect::new(
+            drawer_area.x,
+            content_top,
+            drawer_area.w,
+            (drawer_area.bottom() - content_top).max(0.0),
+        );
+        (files_area, drawer_area, info_content)
+    }
+
+    /// 折叠或展开 Git 日志提交详情栏中的「提交信息」抽屉，并记住状态。
+    pub(in crate::app) fn toggle_log_commit_info(&mut self) {
+        let from = self.log_commit_info_shown();
+        let shown = !self.log_commit_info_open();
+        self.update_state(move |state| state.log_commit_info = Some(shown));
+        let clock = self.clock(crate::app::animation::TREE_ANIMATION);
+        self.git.log.commit_info_motion = clock.map(|clock| (from, clock));
+        if !shown {
+            self.git.log.text_sel = None;
+        }
+        self.request_redraw();
+    }
+
+    /// 拖动详情栏「提交信息」抽屉上沿分隔线：向上拖动增大高度，松开时写入状态文件。
+    pub(in crate::app) fn drag_log_commit_info_divider(&mut self, start: f32, size: f32, y: f32) {
+        let (min_open, max_open) = commit_info_bounds(self.log_parts().details.h.max(0.0));
+        let height = (size - (y - start)).clamp(min_open, max_open);
+        self.state.log_commit_info_height = Some(height);
+        self.git.log.commit_info_motion = None;
+        self.request_redraw();
+    }
+
+    /// 双击分隔线：将「提交信息」抽屉恢复为默认高度并记住。
+    pub(in crate::app) fn reset_log_commit_info_height(&mut self) {
+        self.update_state(|state| state.log_commit_info_height = None);
+        self.git.log.commit_info_motion = None;
+        self.request_redraw();
+    }
+
     /// 详情里列着的改动的文件（比较两个版本时是两者之间的）；还没取回来时为 `None`。
     fn log_shown_files(&self) -> Option<&[CommitFile]> {
         let view = self.log_view()?;
         if let Some(compare) = &view.compare {
             return compare.files.as_deref();
         }
-        let oid = view.selected_oid()?;
-        let details = view.details.as_ref().filter(|d| d.oid == oid)?;
+        let commit = view.commits.get(view.selected?)?;
+        let details = view.details.as_ref().filter(|d| d.matches(commit))?;
         details.files.as_deref()
     }
 
@@ -559,6 +669,7 @@ impl App {
         let folds = &self.git.log.details_folds;
         let key = RowsKey {
             panel: false,
+            root: self.active_log_root().map(Path::to_path_buf),
             id,
             len: files.len(),
             shape,
@@ -638,10 +749,16 @@ impl App {
         (order().find(|&i| files[i].lines.is_some())).or_else(|| order().next())
     }
 
-    /// 让详情里第 `i` 个文件露出来：按上一帧画出来的文件行推算它在哪，在详情一栏外面就滚。
+    /// 让详情里第 `i` 个文件露出来：按上一帧画出来的文件行推算它在哪，在文件区外面就滚。
     pub(super) fn reveal_log_file(&mut self, i: usize) {
         let area = self.log_parts().details;
-        let bottom = area.bottom() - DETAILS_FOOTER;
+        let comparing = self.log_view().is_some_and(|v| v.compare.is_some());
+        let (top_edge, bottom) = if comparing {
+            (area.y, area.bottom())
+        } else {
+            let (files_area, _, _) = self.log_details_split(area);
+            (files_area.y, files_area.bottom())
+        };
         // 目录标题行和文件行一样高：按两个文件在各行里的位置之差推算。
         let rows = self.log_file_layout();
         let at = |i: usize| rows.iter().position(|r| r.file() == Some(i));
@@ -657,8 +774,8 @@ impl App {
         let Some(view) = self.log_view_mut() else {
             return;
         };
-        if top < area.y {
-            view.details_scroll = (view.details_scroll - (area.y - top) - 8.0).max(0.0);
+        if top < top_edge {
+            view.details_scroll = (view.details_scroll - (top_edge - top) - 8.0).max(0.0);
         } else if top + LOG_FILE_ROW > bottom {
             view.details_scroll += top + LOG_FILE_ROW - bottom + 8.0;
         }
@@ -670,23 +787,24 @@ impl App {
     pub(crate) fn log_child_oids(
         &self,
         view: &winc_editor::git::log::LogView,
-        oid: &str,
+        parent: &Commit,
     ) -> Rc<[String]> {
         let (generation, loaded) = (view.generation(), view.commits.len());
         let mut cache = self.git.log.children.borrow_mut();
         if let Some(c) = cache.as_ref()
-            && (c.generation, c.loaded, c.parent.as_str()) == (generation, loaded, oid)
+            && (c.generation, c.loaded) == (generation, loaded)
+            && c.parent.matches(parent)
         {
             return Rc::clone(&c.oids);
         }
         let oids: Rc<[String]> = (view.commits.iter())
-            .filter(|c| c.parents.iter().any(|p| p == oid))
+            .filter(|c| c.repository == parent.repository && c.parents.contains(&parent.oid))
             .map(|c| c.oid.clone())
             .collect();
         *cache = Some(Children {
             generation,
             loaded,
-            parent: oid.to_owned(),
+            parent: parent.key(),
             oids: Rc::clone(&oids),
         });
         oids
@@ -696,10 +814,9 @@ impl App {
     pub(super) fn press_log_child(&mut self, i: usize) {
         let row = self.log_doc().and_then(|d| {
             let view = d.log.as_deref()?;
-            let oid = view.selected_oid()?;
-            let children = self.log_child_oids(view, oid);
+            let children = self.log_child_oids(view, view.commits.get(view.selected?)?);
             let child = children.get(i)?;
-            view.commits.iter().position(|c| c.oid == *child)
+            view.commit_row(child)
         });
         if let Some(row) = row {
             self.jump_log_row(row);
@@ -708,16 +825,17 @@ impl App {
 
     /// 双击了第 `row` 个提交：打开它第一个有差异的文件；文件还没取回来就等取回来再开。
     pub(in crate::app) fn open_log_row_first_file(&mut self, row: usize) {
-        let Some(oid) = self
-            .log_doc()
-            .and_then(|d| d.log.as_deref()?.commits.get(row).map(|c| c.oid.clone()))
+        let Some(key) = self
+            .log_view()
+            .and_then(|v| v.commits.get(row))
+            .map(Commit::key)
         else {
             return;
         };
         if let Some(first) = self.log_first_file() {
             self.open_log_file(first);
         } else {
-            self.git.log.open_first = Some(oid);
+            self.git.log.open_first = Some(key);
         }
     }
 }

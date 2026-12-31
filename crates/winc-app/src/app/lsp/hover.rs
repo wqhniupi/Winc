@@ -1,10 +1,14 @@
-//! 光标和鼠标处的语言服务器说明，共用悬停提示的停留时间。
+//! 光标和鼠标处的语言服务器说明与图片预览，共用悬停提示的停留时间。
+
+mod plugin;
 
 use std::ops::Range;
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use winc_core::{Lines, Selection};
 use winc_lsp::{Hover, Markup, MarkupKind, PositionEncoding, Request};
+use winc_preview::image::{self, Pixels};
 use winc_preview::markdown::{Block, IMAGE_MARK, Inline};
 
 use super::features::{Feature, Lane};
@@ -20,29 +24,99 @@ struct Anchor {
     revision: u64,
     /// 卡片所附的字符位置。
     at: usize,
-    /// 鼠标触发时所指名字的字符范围（起点，终点）；由命令触发时为 `None`。
+    /// 鼠标触发时所指名字或链接的字符范围（含终点），由命令触发时为 `None`。
     word: Option<(usize, usize)>,
+}
+
+/// 每次悬停使用独立的接收端，收起卡片后不再接收或保留该图片；读取失败时发送 `None`。
+enum HoverImage {
+    Loading(mpsc::Receiver<Option<Pixels>>),
+    Ready(Pixels),
 }
 
 /// 悬停说明的计时及可见结果。
 #[derive(Default)]
 pub(super) struct HoverState {
-    /// 提供当前说明的服务器唤醒标识。
-    pub(super) wake: u64,
+    /// 各服务器的应答，顺序与文档中的服务器一致。
+    answers: Vec<Answer>,
     /// 最近一次在正文中的鼠标位置。
     point: Option<(f32, f32)>,
     /// 鼠标停稳后发起查询的时间。
     due: Option<Instant>,
     /// 查询或卡片当前附着的位置。
     anchor: Option<Anchor>,
+    /// 当前链接的图片，加载期间不显示卡片。
+    image: Option<HoverImage>,
     /// 服务器返回的行及其字体类型。
     lines: Vec<HoverLine>,
     /// 已缓存说明所属文档、版本、查询位置和显示位置。
     cached: Option<(DocumentId, u64, usize, usize)>,
-    /// 缓存的说明是否来自内联提示：同一位置上名字的说明须另行查询。
-    inlay: bool,
+    /// 内联提示所属的服务器，同一位置上名字的说明须另行查询。
+    inlay: Option<u64>,
     /// 当前卡片显示的是插件命令的输出时，为命令启动时的选区，卡片依据它判断选区是否移动过。
     command: Option<Selection>,
+}
+
+/// 代码框的诊断在应答中的来源编号，不与服务器的编号重复。
+const NOTES: u64 = u64::MAX;
+
+/// 一次服务器运行在当前查询中的应答。
+#[derive(Default)]
+struct Answer {
+    wake: u64,
+    display: usize,
+    /// 尚未应答时为 `None`，空应答为没有行的列表。
+    lines: Option<Vec<HoverLine>>,
+    /// 保留限长后的原文，以便插件启停后重新转换。
+    contents: Vec<Markup>,
+    /// 最近一次转换的插件标识和进程启动序号。尚未转换或转换被打断时为 `None`。
+    providers: Option<Vec<(Arc<str>, u64)>>,
+    /// 当前正在等待的插件请求。
+    asked: Option<plugin::Asked>,
+    /// 插件转换后的行，代替 `lines` 显示。
+    shown: Option<Vec<HoverLine>>,
+    /// 该应答在合并后的行列表中的结束位置，不含此位置。
+    end: usize,
+}
+
+impl HoverState {
+    /// 只显示每段文字的第一份应答，保留重复项供前面的服务器退出后使用。
+    fn merge(&mut self) {
+        self.lines.clear();
+        for i in 0..self.answers.len() {
+            let (earlier, rest) = self.answers.split_at_mut(i);
+            let answer = &mut rest[0];
+            if let Some(lines) = &answer.lines
+                && !lines.is_empty()
+                && !earlier
+                    .iter()
+                    .filter_map(|a| a.lines.as_ref())
+                    .any(|other| other == lines)
+            {
+                if self.lines.is_empty()
+                    && let Some((_, _, _, display)) = &mut self.cached
+                {
+                    *display = answer.display;
+                }
+                // 诊断与其后的说明之间用分隔线隔开。
+                if earlier
+                    .first()
+                    .is_some_and(|a| a.wake == NOTES && a.end == self.lines.len())
+                {
+                    self.lines.push(HoverLine::rule());
+                }
+                let lines = answer.shown.as_ref().unwrap_or(lines);
+                self.lines.extend_from_slice(lines);
+            }
+            answer.end = self.lines.len();
+        }
+    }
+
+    /// 返回链接所在行的来源，供打开文件时沿用对应的服务器。
+    pub(super) fn source(&self, line: usize) -> Option<u64> {
+        self.inlay
+            .or_else(|| self.answers.iter().find(|a| line < a.end).map(|a| a.wake))
+    }
 }
 
 /// 语言服务器说明行的显示类别。
@@ -217,7 +291,7 @@ const LINE_CHARS: usize = 480;
 /// 解析与逐字测量都在界面线程上进行，开销与字节数成正比。卡片最宽 700 逻辑像素
 /// （`TOOLTIP_MAX_WIDTH`），一行约 100 个字符，32 KiB 约 330 行，远超卡片的最大高度；
 /// 超出的部分不显示，末尾以「…」一行标明。
-const MARKUP_BYTES: usize = 32 * 1024;
+pub(in crate::app) const MARKUP_BYTES: usize = 32 * 1024;
 
 /// 查找名字时在所指字符两侧读取的字符数（字符，256）。
 ///
@@ -227,25 +301,42 @@ const NAME_WINDOW: usize = 256;
 impl App {
     /// 供键位表调用，立即查找光标处的说明。
     pub(in crate::app) fn show_lsp_hover(&mut self) {
-        if let Some((at, _)) = self.name_span().filter(|_| self.lsp_any(|caps| caps.hover)) {
-            self.request_hover(at, None);
+        self.sync_code_boxes();
+        if let Some(doc) = (self.code_box_document()).and_then(|id| self.editor.document(id)) {
+            let head = doc.selection.head;
+            let at = name_range(doc, head).map_or(head, |name| name.start);
+            return self.request_hover(doc.id, at, None, head);
+        }
+        if let Some((at, _)) = self.name_span().filter(|_| self.lsp_any(|caps| caps.hover))
+            && let Some(doc) = self.editor.active()
+        {
+            self.request_hover(doc.id, at, None, at);
         }
     }
 
     /// 收起说明，并取消还未处理的悬停请求。
     pub(in crate::app) fn dismiss_lsp_hover(&mut self) {
         self.lsp.hover.command = None;
+        self.lsp.hover.image = None;
+        self.cancel_hover_plugins();
         if self.lsp.hover.anchor.take().is_some() {
             self.cancel_lsp(Lane::Hover);
             self.request_redraw();
         }
     }
 
-    /// 在鼠标停稳时为正文中的名字发起查询；指针离开所查的名字和说明卡片时收起说明。
+    /// 收起由指针触发的说明；由命令触发的说明附在光标处，保持显示。
+    pub(in crate::app) fn dismiss_pointer_hover(&mut self) {
+        if self.lsp.hover.anchor.is_some_and(|a| a.word.is_some()) {
+            self.dismiss_lsp_hover();
+        }
+    }
+
+    /// 鼠标停稳时预览图片或查询名字的说明，指针离开所指文字和卡片时收起。
     ///
     /// 指针在诊断卡片或说明卡片上时保留已有的说明，不重新查询：说明与诊断合并在诊断卡片中
     /// 显示，移入卡片后可以滚动和选择其中的文字。
-    pub(super) fn lsp_hover_tick(&mut self, now: Instant) -> Option<Instant> {
+    pub(super) fn lsp_hover_tick(&mut self, now: Instant, hover: bool) -> Option<Instant> {
         if matches!(self.pointer.hover, crate::app::Hover::LspDiagnostic(_))
             && self.lsp_in_pointer_card()
         {
@@ -254,11 +345,10 @@ impl App {
         let in_card = self.lsp_tip_holds(TipCard::Hover);
         let point = self.hover_point().filter(|_| !in_card);
         if self.lsp.hover.anchor.is_some_and(|anchor| {
-            (!in_card && anchor.word.is_some_and(|word| !self.on_word(point, word)))
+            (!in_card && anchor.word.is_some() && !self.on_word(point, anchor))
                 || !self
-                    .editor
-                    .active()
-                    .is_some_and(|doc| doc.id == anchor.doc && doc.revision == anchor.revision)
+                    .shown_document(anchor.doc)
+                    .is_some_and(|doc| doc.revision == anchor.revision)
         }) {
             self.dismiss_lsp_hover();
         }
@@ -271,7 +361,7 @@ impl App {
 
         if self.lsp.hover.point != point {
             self.lsp.hover.point = point;
-            self.lsp.hover.due = point.map(|_| now + crate::theme::LSP_HOVER_DELAY);
+            self.lsp.hover.due = point.map(|_| now + winc_theme::LSP_HOVER_DELAY);
         }
         let due = self.lsp.hover.due?;
         if now < due {
@@ -279,16 +369,109 @@ impl App {
         }
         self.lsp.hover.due = None;
         let (x, y) = point?;
-        if self.lsp_inlay_tip(x, y) {
+        if let Some((doc, at)) = self.code_box_under((x, y)) {
+            let word = (name_range(self.editor.document(doc)?, at))
+                .filter(|range| range.contains(&at))
+                .or_else(|| self.code_box_notes(doc, at).1)?;
+            let end = word.end.saturating_sub(1).max(word.start);
+            self.request_hover(doc, word.start, Some((word.start, end)), at);
+            return None;
+        }
+        if self.lsp.hover.image.is_some() || (hover && self.lsp_inlay_tip(x, y)) {
             return None;
         }
         let at = self.pos_under(x, y)?;
-        let range = name_range(self.editor.active()?, at)?;
-        self.request_hover(range.start, Some((range.start, range.end)));
+        if self.config.preview_images_on_hover == Some(true)
+            && let Some((link, path)) = self.image_link_at(at)
+        {
+            self.dismiss_lsp_hover();
+            self.lsp.hover.cached = None;
+            self.lsp.hover.answers.clear();
+            self.lsp.hover.anchor = Some(Anchor {
+                doc: link.doc,
+                revision: link.revision,
+                at,
+                word: Some((link.from, link.to - 1)),
+            });
+            self.load_hover_image(&path);
+            return None;
+        }
+        if !hover {
+            return None;
+        }
+        let doc = self.editor.active()?;
+        let range = name_range(doc, at).filter(|range| range.contains(&at))?;
+        self.request_hover(doc.id, range.start, Some((range.start, range.end - 1)), at);
         None
     }
 
-    /// 返回可以查询说明的鼠标位置：鼠标在窗口内、位于编辑区的文字区域且没有被浮层或面板
+    /// 在后台读取文件并按显示大小绘制，只保留缩小后的像素。
+    fn load_hover_image(&mut self, path: &Path) {
+        let (sender, receiver) = mpsc::channel();
+        self.lsp.hover.image = Some(HoverImage::Loading(receiver));
+        let proxy = self.link.proxy.clone();
+        let scale = self.frame.renderer.as_ref().map_or(1.0, |r| r.scale());
+        let read = self.markdown_image_reader(path, "");
+        let svg = image::is_svg(path).then(|| path.to_owned());
+        winc_editor::background::spawn(move || {
+            let pixels = (|| {
+                // 位图读取器已检查文件类型和大小，直接读取文本的矢量图在此检查。
+                if let Some(path) = svg
+                    && !winc_backend::fs::metadata(path)
+                        .is_ok_and(|m| m.is_file() && m.len <= image::FILE_MAX)
+                {
+                    return None;
+                }
+                let picture = read().ok()?;
+                let (w, h) = (picture.width as f32, picture.height as f32);
+                let ratio = (320.0 / w).min(240.0 / h).min(1.0 / picture.density as f32) * scale;
+                Some(picture.render(
+                    (w * ratio).round().max(1.0) as u32,
+                    (h * ratio).round().max(1.0) as u32,
+                ))
+            })();
+            if sender.send(pixels).is_ok()
+                && let Some(proxy) = proxy
+            {
+                let _ = proxy.send_event(UserEvent::ImageReady);
+            }
+        });
+    }
+
+    /// 收下当前链接的图片；读取失败时清除加载态以恢复诊断等其他悬停提示。
+    pub(in crate::app) fn poll_hover_image(&mut self) {
+        let Some(HoverImage::Loading(receiver)) = &self.lsp.hover.image else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(pixels) => self.lsp.hover.image = pixels.map(HoverImage::Ready),
+            Err(mpsc::TryRecvError::Disconnected) => self.lsp.hover.image = None,
+            Err(mpsc::TryRecvError::Empty) => return,
+        }
+        self.request_redraw();
+    }
+
+    /// 返回图片卡片的位置及已就绪的像素，等待图片时也占用悬停位置。
+    pub(crate) fn hover_image(&self) -> Option<(usize, Option<&Pixels>)> {
+        let image = self.lsp.hover.image.as_ref()?;
+        let anchor = self.lsp.hover.anchor?;
+        let doc = self.editor.active()?;
+        if self.config.preview_images_on_hover != Some(true)
+            || !self.cursor_inside()
+            || (doc.id, doc.revision) != (anchor.doc, anchor.revision)
+        {
+            return None;
+        }
+        Some((
+            anchor.at,
+            match image {
+                HoverImage::Loading(_) => None,
+                HoverImage::Ready(pixels) => Some(pixels),
+            },
+        ))
+    }
+
+    /// 返回可以查询说明的鼠标位置：鼠标在窗口内、位于编辑区或代码框的文字区域且没有被浮层或面板
     /// 挡住，不要求键盘焦点在编辑区，没有拖动、对话框、设置浮层或快速打开面板。
     fn hover_point(&self) -> Option<(f32, f32)> {
         let mouse = self.mouse();
@@ -298,21 +481,32 @@ impl App {
             && !self.settings.open
             && !self.overlays.has_dialog()
             && !self.overlays.picker.open
-            && self.layout.text.contains(mouse.0, mouse.1)
-            && self.over_editor_text())
+            && (self.layout.text.contains(mouse.0, mouse.1) && self.over_editor_text()
+                || self.code_box_under(mouse).is_some()))
         .then_some(mouse)
     }
 
-    /// 鼠标位置 `point` 是否落在名字 `word`（起点，终点）上；终点处也算在内。
-    fn on_word(&self, point: Option<(f32, f32)>, (start, end): (usize, usize)) -> bool {
-        point
-            .and_then(|(x, y)| self.pos_under(x, y))
-            .is_some_and(|at| (start..=end).contains(&at))
+    /// 鼠标位置 `point` 是否落在 `anchor` 的名字（起点，终点）上，终点处也算在内。
+    fn on_word(&self, point: Option<(f32, f32)>, anchor: Anchor) -> bool {
+        let at = point.and_then(|(x, y)| {
+            if self.code_box_owner(anchor.doc) {
+                let (doc, at) = self.code_box_under((x, y))?;
+                return (doc == anchor.doc).then_some(at);
+            }
+            self.pos_under(x, y)
+        });
+        (anchor.word.zip(at)).is_some_and(|((start, end), at)| (start..=end).contains(&at))
     }
 
-    /// 将已经定位的名字交给服务器查询。
-    fn request_hover(&mut self, at: usize, word: Option<(usize, usize)>) {
-        let Some(doc) = self.editor.active() else {
+    /// 将文档 `id` 中已经定位的名字交给服务器查询。名字在代码框中时，先列出 `point` 处的诊断。
+    fn request_hover(
+        &mut self,
+        id: DocumentId,
+        at: usize,
+        word: Option<(usize, usize)>,
+        point: usize,
+    ) {
+        let Some(doc) = self.editor.document(id) else {
             return;
         };
         let anchor = Anchor {
@@ -322,26 +516,90 @@ impl App {
             word,
         };
         if self.lsp.hover.anchor == Some(anchor) {
+            self.ask_hover_plugins();
             return;
         }
         self.dismiss_lsp_hover();
-        if !self.lsp.hover.inlay
+        let servers = || {
+            self.lsp.keys(anchor.doc).filter_map(|key| {
+                let sent = self.lsp.sessions.get(key)?.documents.get(&anchor.doc)?;
+                self.lsp_server_caps(key)?.hover.then_some(sent.server)
+            })
+        };
+        let answers = &self.lsp.hover.answers;
+        if !answers.is_empty()
+            && answers.iter().all(|a| a.lines.is_some())
+            && servers().eq(answers.iter().map(|a| a.wake))
             && self.lsp.hover.cached.is_some_and(|(doc, revision, at, _)| {
                 (doc, revision, at) == (anchor.doc, anchor.revision, anchor.at)
             })
         {
             self.lsp.hover.anchor = Some(anchor);
+            self.ask_hover_plugins();
             self.request_redraw();
             return;
         }
-        if self.request_lsp(Feature::Hover, move |doc, caps| {
+        let notes = self.code_box_notes(id, point).0;
+        let noted = !notes.is_empty();
+        let notes = noted.then_some(Answer {
+            wake: NOTES,
+            display: at,
+            lines: Some(notes),
+            ..Answer::default()
+        });
+        let servers = servers().map(|wake| Answer {
+            wake,
+            display: at,
+            ..Answer::default()
+        });
+        let answers = notes.into_iter().chain(servers).collect();
+        if self.request_lsp_in(id, Feature::Hover, move |doc, caps| {
             if !caps.hover {
                 return None;
             }
             let position = caps.encoding.position(doc.text().rope()?, at)?;
             Some(Request::Hover(position))
-        }) {
-            self.lsp.hover.anchor = Some(anchor);
+        }) || noted
+        {
+            let state = &mut self.lsp.hover;
+            state.anchor = Some(anchor);
+            state.cached = Some((anchor.doc, anchor.revision, at, at));
+            state.inlay = None;
+            state.answers = answers;
+            state.merge();
+            if noted {
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// 仅移除已与文档解除关联的服务器提供的说明。
+    pub(super) fn forget_detached_hover(&mut self, id: DocumentId) {
+        let state = &mut self.lsp.hover;
+        let attached = |wake| {
+            self.editor
+                .document(id)
+                .is_some_and(|d| d.lsp_attached_to(wake))
+        };
+        if state.command.is_some()
+            || state.cached.is_some_and(|(doc, ..)| doc != id)
+            || state.inlay.is_some_and(attached)
+        {
+            return;
+        }
+        let cancelled: Vec<_> = state
+            .answers
+            .extract_if(.., |a| !attached(a.wake))
+            .filter_map(|mut a| a.cancel())
+            .collect();
+        if state.answers.is_empty() {
+            *state = HoverState::default();
+        } else {
+            state.merge();
+            self.ask_hover_plugins();
+        }
+        for (plugin, call) in cancelled {
+            self.code_document_cancel(&plugin, call);
         }
     }
 
@@ -352,31 +610,44 @@ impl App {
         encoding: PositionEncoding,
         hover: Option<Hover>,
     ) {
-        if !self.lsp.hover.anchor.is_some_and(|anchor| {
-            anchor
-                .word
-                .is_none_or(|word| self.on_word(self.hover_point(), word))
-        }) {
-            return;
-        }
-        let Some(hover) = hover else { return };
         let Some(anchor) = self.lsp.hover.anchor else {
             return;
         };
-        let display = hover
-            .range
+        // 选取诊断正文时保持卡片和文字位置不变，下次悬停再查询未显示的说明。
+        if anchor.word.is_some() && self.lsp_tip_selecting(TipCard::Diagnostic) {
+            return;
+        }
+        if anchor.word.is_some()
+            && !self.on_word(self.hover_point(), anchor)
+            && !self.lsp_tip_holds(TipCard::Hover)
+            && !self.lsp_in_pointer_card()
+        {
+            return;
+        }
+        let state = &mut self.lsp.hover;
+        let Some(answer) = state.answers.iter_mut().find(|a| a.wake == wake) else {
+            return;
+        };
+        let lines = hover
+            .as_ref()
+            .map_or_else(Vec::new, |h| markup_lines(&h.contents));
+        let empty = lines.iter().all(|line| line.text.trim().is_empty());
+        answer.lines = Some(if empty { Vec::new() } else { lines });
+        if empty {
+            return;
+        }
+        answer.display = hover
+            .as_ref()
+            .and_then(|h| h.range)
             .and_then(|range| {
-                let rope = self.editor.active()?.text().rope()?;
+                let rope = self.editor.document(anchor.doc)?.text().rope()?;
                 encoding.offset(rope, range.start)
             })
             .unwrap_or(anchor.at);
-        self.lsp.hover.wake = wake;
-        self.lsp.hover.cached = Some((anchor.doc, anchor.revision, anchor.at, display));
-        self.lsp.hover.inlay = false;
-        self.lsp.hover.lines = markup_lines(&hover.contents);
-        if !self.lsp.hover.lines.is_empty() {
-            self.request_redraw();
-        }
+        answer.contents = hover.map_or_else(Vec::new, |h| clipped(h.contents));
+        state.merge();
+        self.ask_hover_plugins();
+        self.request_redraw();
     }
 
     /// 在字符位置 `at` 处的内联提示上显示其说明 `tooltip`，使用与名字的说明相同的卡片；鼠标离开
@@ -391,13 +662,13 @@ impl App {
             at,
             word: Some((at, at)),
         };
-        if self.lsp.hover.anchor == Some(anchor) && self.lsp.hover.inlay {
+        if self.lsp.hover.anchor == Some(anchor) && self.lsp.hover.inlay == Some(wake) {
             return;
         }
         self.dismiss_lsp_hover();
-        self.lsp.hover.wake = wake;
+        self.lsp.hover.answers.clear();
         self.lsp.hover.cached = Some((anchor.doc, anchor.revision, at, at));
-        self.lsp.hover.inlay = true;
+        self.lsp.hover.inlay = Some(wake);
         self.lsp.hover.lines = markup_lines(std::slice::from_ref(tooltip));
         self.lsp.hover.anchor = Some(anchor);
         self.request_redraw();
@@ -433,7 +704,8 @@ impl App {
         });
         // 与内联提示的说明相同，同一位置之后的悬停查询不复用这段输出。
         hover.cached = Some((id, revision, at, at));
-        hover.inlay = true;
+        hover.inlay = None;
+        hover.answers.clear();
         hover.lines = lines;
         hover.command = Some(selection);
         self.request_redraw();
@@ -482,9 +754,8 @@ impl App {
         if (cached_doc, cached_revision, query) != (anchor.doc, anchor.revision, anchor.at) {
             return None;
         }
-        let doc = self.editor.active()?;
-        if doc.id != anchor.doc
-            || doc.revision != anchor.revision
+        let doc = self.shown_document(anchor.doc)?;
+        if doc.revision != anchor.revision
             || !(doc.lsp_attached() || self.lsp.hover.command.is_some())
             || self.lsp.hover.lines.is_empty()
             || (anchor.word.is_some() && !self.cursor_inside())
@@ -494,11 +765,17 @@ impl App {
         Some((display, &self.lsp.hover.lines))
     }
 
+    /// 当前说明所属的代码框文档，说明在编辑区中时返回 `None`。
+    pub(crate) fn lsp_hover_box(&self) -> Option<DocumentId> {
+        let doc = self.lsp.hover.anchor?.doc;
+        self.code_box_owner(doc).then_some(doc)
+    }
+
     /// 返回由指针触发、可与诊断合并显示的说明。
     ///
     /// 与 [`Self::lsp_hover_card`] 不同，指针移出所查的名字后仍然返回：指针移入诊断卡片时说明
     /// 保持显示，离开卡片时由悬停计时收起。
-    pub(crate) fn lsp_pointer_hover(&self) -> Option<&[HoverLine]> {
+    pub(crate) fn lsp_pointer_hover(&self, card: &card::DiagnosticCard) -> Option<&[HoverLine]> {
         let anchor = self
             .lsp
             .hover
@@ -506,10 +783,20 @@ impl App {
             .filter(|anchor| anchor.word.is_some())?;
         let (doc, revision, query, _) = self.lsp.hover.cached?;
         let active = self.editor.active()?;
-        ((doc, revision, query) == (anchor.doc, anchor.revision, anchor.at)
-            && (active.id, active.revision) == (doc, revision)
-            && !self.lsp.hover.lines.is_empty())
-        .then_some(&self.lsp.hover.lines[..])
+        if (doc, revision, query) != (anchor.doc, anchor.revision, anchor.at)
+            || (active.id, active.revision) != (doc, revision)
+            || (card.doc, card.revision) != (doc, revision)
+        {
+            return None;
+        }
+        // 只略去说明末尾重复的诊断正文和分隔线，保留代码、链接及其原行号。
+        let lines = &self.lsp.hover.lines;
+        let last = lines.iter().rposition(|line| {
+            !matches!(line.kind, HoverKind::Text | HoverKind::Rule)
+                || !line.links.is_empty()
+                || !(line.text.is_empty() || card.entries.iter().any(|e| e.message == line.text))
+        })?;
+        Some(&lines[..=last])
     }
 }
 
@@ -729,6 +1016,24 @@ fn openable(url: &str) -> bool {
     url.contains("://") || url.starts_with("mailto:")
 }
 
+/// 返回各项说明合计不超过 [`MARKUP_BYTES`] 个字节的开头部分。
+fn clipped(mut items: Vec<Markup>) -> Vec<Markup> {
+    let mut budget = MARKUP_BYTES;
+    items.retain_mut(|item| {
+        if budget == 0 {
+            return false;
+        }
+        if item.value.len() > budget {
+            item.value = clip_markup(&item.value, budget).0.to_owned();
+            budget = 0;
+        } else {
+            budget -= item.value.len();
+        }
+        !item.value.is_empty()
+    });
+    items
+}
+
 /// 返回 `text` 的开头部分：不超过 `budget` 个字节，在行尾截断，以及是否略去了内容。
 ///
 /// 最后一个换行距上限超过 [`LINE_CHARS`] 个字符时在上限处的字符边界截断，超长的行仍保留
@@ -807,5 +1112,79 @@ mod tests {
         let second = text.find("short").unwrap();
         assert_eq!(name_range(&doc, second), Some(second..second + 5));
         assert_eq!(name_range(&doc, 0), None);
+    }
+
+    #[test]
+    fn hover_merge_keeps_distinct_links_and_failed_image_clears_loading() {
+        let link = |url: &str| {
+            vec![HoverLine {
+                text: "Docs".into(),
+                kind: HoverKind::Text,
+                links: vec![(0..4, url.into())],
+            }]
+        };
+        let mut state = HoverState {
+            answers: vec![
+                Answer {
+                    wake: 1,
+                    display: 0,
+                    lines: Some(link("https://example.com/a")),
+                    ..Answer::default()
+                },
+                Answer {
+                    wake: 2,
+                    display: 0,
+                    lines: Some(link("https://example.com/b")),
+                    ..Answer::default()
+                },
+                Answer {
+                    wake: 3,
+                    display: 0,
+                    lines: Some(link("https://example.com/b")),
+                    ..Answer::default()
+                },
+            ],
+            ..HoverState::default()
+        };
+        state.merge();
+        assert_eq!(state.lines.len(), 2);
+        assert_eq!(state.lines[0].links[0].1, "https://example.com/a");
+        assert_eq!(state.lines[1].links[0].1, "https://example.com/b");
+
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.lsp.hover.image = Some(HoverImage::Loading(rx));
+        tx.send(None).unwrap();
+        app.poll_hover_image();
+        assert!(app.lsp.hover.image.is_none());
+    }
+
+    #[test]
+    fn cursor_left_dismisses_pointer_hover_but_keeps_command_hover() {
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.pointer.cursor_inside = true;
+        let command = Anchor {
+            doc: DocumentId(1),
+            revision: 0,
+            at: 2,
+            word: None,
+        };
+        app.lsp.hover.anchor = Some(command);
+        app.cursor_left();
+        assert_eq!(app.lsp.hover.anchor, Some(command));
+
+        app.pointer.cursor_inside = true;
+        app.lsp.hover.anchor = Some(Anchor {
+            word: Some((0, 4)),
+            ..command
+        });
+        app.cursor_left();
+        assert!(app.lsp.hover.anchor.is_none());
     }
 }

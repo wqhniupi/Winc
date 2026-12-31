@@ -3,7 +3,9 @@
 //!
 //! 远程是同一台机器上的裸仓库；依赖本机 `git`，找不到时跳过。
 
-use super::super::tests::fixtures::{Template, copy_template, fixture_command, init_repo};
+use super::super::tests::fixtures::{
+    Template, append_config, copy_template, fixture_command, init_repo,
+};
 use super::super::tests::real_git;
 use super::*;
 
@@ -131,6 +133,54 @@ fn commits_pushed_by_others_are_pulled_before_pushing() {
     );
 }
 
+/// 手选上游被拒后，不能把另一分支的提交送出去，也不能改推配置里的默认远程。
+#[test]
+fn retry_only_pushes_the_rejected_branch_to_the_selected_remote() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let (work, origin) = three_lines("retry-push");
+    let fork = crate::test_util::scratch("retry-push-fork");
+    init_bare(&fork);
+    sh(&work, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    sh(&work, &["config", "branch.main.pushRemote", "fork"]);
+    push_from_peer("retry-push-peer", &origin, "other.txt", "theirs");
+    sh(&work, &["commit", "--allow-empty", "-m", "ours"]);
+    let Pushed::Rejected(_, push) = git
+        .push_current(&work, "main", Some(("origin", "main", true)))
+        .unwrap()
+    else {
+        panic!("上游已分叉，应先询问拉取方式");
+    };
+
+    // 同一提交上切出新分支，不能仅凭提交号认定分支未变。
+    sh(&work, &["switch", "-c", "side"]);
+    assert!(git.retry_push(&work, &push, false).is_err());
+    sh(&work, &["switch", "main"]);
+    // 远程名没变，推送地址变了。应在拉取改写工作区之前停止。
+    sh(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            fork.to_str().unwrap(),
+        ],
+    );
+    assert!(git.retry_push(&work, &push, false).is_err());
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), push.oid);
+    sh(&work, &["config", "--unset", "remote.origin.pushurl"]);
+    sh(&work, &["tag", "private"]);
+    git.retry_push(&work, &push, false).unwrap();
+    assert_eq!(
+        sh(&origin, &["rev-parse", "main"]),
+        sh(&work, &["rev-parse", "HEAD"])
+    );
+    assert!(sh(&fork, &["branch", "--list"]).is_empty());
+    assert!(sh(&origin, &["tag", "--list"]).is_empty());
+}
+
 fn initial_peer(name: &str, remote: &Path, three_lines: bool) -> PathBuf {
     let peer = crate::test_util::scratch(name);
     copy_template(&peer, Template::SyncPeer(three_lines), |dir| {
@@ -238,6 +288,10 @@ fn an_untracked_file_in_the_way_stops_the_pull_without_losing_changes() {
     let text = std::fs::read_to_string(work.join("a.txt")).unwrap();
     assert_eq!(text, "one\ntwo\nTHREE\n");
     assert_eq!(git.stash_tip(&work), None);
+}
+
+fn upstream_target(values: &str, branch: &str) -> Option<(String, String)> {
+    SyncConfig::parse(values, branch).upstream_target(branch)
 }
 
 /// 上游与当前分支不同名（从别人的合并请求签出的分支常常这样）：推送、同步写明推到上游；
@@ -388,6 +442,53 @@ fn force_push_checks_the_previewed_tip_even_after_fetch() {
     assert_eq!(sh(&remote, &["rev-parse", "main"]), before);
 }
 
+/// 切换到尚未发布的分支后，菜单中的推送目标和变基选项应按该分支的配置更新。
+#[test]
+fn refresh_respects_branch_overrides_and_publish_refspecs() {
+    let Some(git) = real_git() else { return };
+    let (work, _) = cloned("refresh-sync");
+    // 末尾的全角空格属于分支名，不能套用去掉它后的分支配置。
+    let branch = "topic.v2\u{3000}";
+    append_config(
+        &work,
+        &format!(
+            r#"
+[remote "review"]
+    url = .
+    push = refs/heads/*:refs/for/*
+[remote]
+    pushDefault = origin
+[pull]
+    rebase = true
+[branch "{branch}"]
+    pushRemote = review
+    rebase = false
+"#
+        ),
+    );
+    let cancel = Cancel::default();
+    let main = git.sync_settings(&work, Some(&Head::Branch("main".into())), &cancel);
+    assert!(main.pull_rebase);
+    assert_eq!(main.destination, Some(("origin".into(), "main".into())));
+    // 同名标签会让 symbolic-ref --short 加上 heads/ 前缀。
+    sh(&work, &["switch", "-q", "-c", branch]);
+    sh(&work, &["tag", branch]);
+    let status = git.status(&work, &cancel).unwrap();
+    let topic = git.sync_settings(&work, status.head.as_ref(), &cancel);
+    assert!(!topic.pull_rebase);
+    assert_eq!(topic.publish_remote.as_deref(), Some("review"));
+    assert_eq!(git.publish_target(&work, None).unwrap(), "review");
+    assert_eq!(git.pull_rebases(&work), Some(topic.pull_rebase));
+    assert_eq!(
+        git.push_destination(&work, Some("review")),
+        topic.destination
+    );
+    assert_eq!(
+        topic.destination,
+        Some(("review".into(), format!("refs/for/{branch}")))
+    );
+}
+
 /// 推到代码评审：对话框里写的完整引用名按原样推送；远程配置了通配的规则时，推送、发布都只把
 /// 当前分支推到规则给出的引用，不推其他分支、不建同名的分支，发布也不设上游。
 #[test]
@@ -439,7 +540,7 @@ fn another_branch_is_pushed_where_its_checkout_would_push() {
         let config = (lines.iter().chain(extra))
             .map(|(k, v)| format!("{k}\n{v}\0"))
             .collect::<String>();
-        branch_target(&config, "pr")
+        SyncConfig::parse(&config, "pr").branch_target("pr")
     };
     let to = |remote: &str, target: &str| Some((remote.to_owned(), target.to_owned()));
     assert_eq!(target(&[]), to("fork", "refs/heads/feat"));
@@ -452,7 +553,7 @@ fn another_branch_is_pushed_where_its_checkout_would_push() {
     assert_eq!(target(&[mine]), to("mine", "refs/heads/pr"));
     let review = ("remote.fork.push", "refs/heads/*:refs/for/*");
     assert_eq!(target(&[review]), to("fork", "refs/for/pr"));
-    assert_eq!(branch_target("", "pr"), None);
+    assert_eq!(SyncConfig::parse("", "pr").branch_target("pr"), None);
 }
 
 /// 不签出的分支：拉取快进到上游，与上游分叉时拒绝、不改分支；推送到上游，没有上游时发布并设为

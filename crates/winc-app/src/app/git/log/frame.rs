@@ -17,10 +17,12 @@ pub(crate) struct LogFrame {
     runs: Vec<TextRun>,
     text_sel: Option<(TextPoint, TextPoint)>,
     details_max: f32,
+    commit_info_scroll: f32,
+    commit_info_max: f32,
     branches_max: f32,
     author_fit: Option<(AuthorFitKey, f32)>,
     author_room: f32,
-    date_fit: Option<((u32, winc_i18n::Locale), f32)>,
+    date_fit: Option<((u32, winc_i18n::Revision), f32)>,
 }
 
 impl std::fmt::Debug for LogFrame {
@@ -47,6 +49,8 @@ impl LogState {
         swap(&mut self.runs, &mut other.runs);
         swap(&mut self.text_sel, &mut other.text_sel);
         swap(&mut self.details_max, &mut other.details_max);
+        swap(&mut self.commit_info_scroll, &mut other.commit_info_scroll);
+        swap(&mut self.commit_info_max, &mut other.commit_info_max);
         swap(&mut self.branches_max, &mut other.branches_max);
         swap(&mut self.author_fit, &mut other.author_fit);
         swap(&mut self.author_room, &mut other.author_room);

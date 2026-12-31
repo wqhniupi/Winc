@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// 恢复一组设置，环形箭头与单项恢复的折返箭头区分。
+pub fn reset_all(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, Icon::RotateCcw, center, 12.0, STROKE, color, clip);
+}
+
 /// 绘制锁图标，9×12：线条风格，锁梁加圆角的锁身，锁身中间一道短竖线是锁孔。
 pub fn lock(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     draw(
@@ -235,6 +240,11 @@ pub fn play_scaled(frame: &mut Frame<'_>, center: (f32, f32), k: f32, color: Col
         color,
         clip,
     );
+}
+
+/// 绘制调试图标（虫子），图形按比例 `k` 缩放，线宽不变。
+pub fn bug_scaled(frame: &mut Frame<'_>, center: (f32, f32), k: f32, color: Color, clip: Rect) {
+    draw(frame, Icon::Bug, center, 14.0 * k, STROKE, color, clip);
 }
 
 /// 暂停播放。

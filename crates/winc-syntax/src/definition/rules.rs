@@ -18,9 +18,14 @@ pub const KINDS: &[(&str, Option<TokenKind>)] = &[
     ("number", Some(TokenKind::Number)),
     ("comment", Some(TokenKind::Comment)),
     ("function", Some(TokenKind::Function)),
+    ("macro", Some(TokenKind::Macro)),
     ("decorator", Some(TokenKind::Decorator)),
     ("property", Some(TokenKind::Property)),
     ("variable", Some(TokenKind::Variable)),
+    ("parameter", Some(TokenKind::Parameter)),
+    ("constant", Some(TokenKind::Constant)),
+    ("namespace", Some(TokenKind::Namespace)),
+    ("operator", Some(TokenKind::Operator)),
     ("tag", Some(TokenKind::Tag)),
     ("attribute", Some(TokenKind::Attribute)),
     ("heading", Some(TokenKind::Heading)),
@@ -32,6 +37,7 @@ pub const KINDS: &[(&str, Option<TokenKind>)] = &[
     ("warning", Some(TokenKind::Warning)),
     ("separator", Some(TokenKind::Separator)),
     ("interpolation", Some(TokenKind::Interpolation)),
+    ("variant", Some(TokenKind::Variant)),
 ];
 /// 普通文本。
 pub const TEXT: u8 = 0;

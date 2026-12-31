@@ -4,8 +4,8 @@
 use cpui_render::{Color, Font, Frame, Rect};
 
 use crate::app::App;
-use crate::theme::Palette;
 use crate::view::ui_text_small;
+use winc_theme::Palette;
 
 /// 计数的一侧。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,15 @@ pub(crate) fn counts(ahead: u32, behind: u32) -> Vec<Count> {
         side: Side::Ahead,
     });
     behind.into_iter().chain(ahead).collect()
+}
+
+/// 状态栏和文件树提示共用的分支文字，末尾依次列出落后和领先的提交数。
+pub(crate) fn with_counts(mut head: String, ahead: u32, behind: u32) -> String {
+    for count in counts(ahead, behind) {
+        head.push(' ');
+        head.push_str(&count.text);
+    }
+    head
 }
 
 /// 一侧计数的颜色。

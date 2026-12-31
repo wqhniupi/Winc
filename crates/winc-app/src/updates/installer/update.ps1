@@ -13,6 +13,64 @@ function Get-Sha256([IO.Stream]$stream) {
     try { -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
     finally { $sha.Dispose() }
 }
+# Sharing violations can occur on open and byte-range locks on read. Retry both
+# under one deadline, always hashing from the beginning on a fresh handle.
+function Open-VerifiedUpdatePackage([string]$path, [string]$expectedHash, [int]$timeoutSeconds = 10) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $stream = $null
+        try {
+            $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            if (-not $expectedHash -or (Get-Sha256 $stream) -ne $expectedHash) {
+                throw 'the update package changed after it was verified'
+            }
+            return $stream
+        } catch {
+            if ($stream) { $stream.Dispose() }
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -isnot [IO.IOException] -or ($cause.HResult -band 0xffff) -notin @(32, 33)) { throw }
+            if ($timer.Elapsed.TotalSeconds -ge $timeoutSeconds) {
+                throw "update package is still locked after $timeoutSeconds seconds: $($cause.Message)"
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+# Release the verified handle before removing the package on either outcome.
+function Remove-UpdatePackage([IO.Stream]$stream, [string]$path) {
+    if ($stream) { $stream.Dispose() }
+    if ($path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+}
+function Wait-Unlocked([string]$directory, [string[]]$paths, [int]$timeoutSeconds = 10) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSeconds)
+    $prefix = [IO.Path]::GetFullPath($directory).TrimEnd([char]92) + [char]92
+    # Wait for sibling processes (winc-pty.exe, OpenConsole.exe) in the install folder, works even un-elevated for MSI.
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $alive = @(Get-Process -Name winc,winc-pty,OpenConsole -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($alive.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    # Then wait for file handles (e.g. AV scanner) to release; skip when un-elevated under Program Files.
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $locked = $false
+        foreach ($path in $paths) {
+            if (-not $path -or -not (Test-Path -LiteralPath $path)) { continue }
+            try {
+                $probe = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                $probe.Dispose()
+            } catch [UnauthorizedAccessException] {
+                return
+            } catch {
+                $locked = $true
+                break
+            }
+        }
+        if (-not $locked) { return }
+        Start-Sleep -Milliseconds 200
+    }
+}
 # Kept for the catch block: the environment variables are removed before the installer runs.
 $Log = if ($Setup) { Join-Path (Split-Path -Parent $Setup) 'install-error.log' }
 try {
@@ -21,13 +79,17 @@ try {
     $parent = Get-Process -Id $ParentId -ErrorAction SilentlyContinue
     if ($parent) { $parent.WaitForExit() }
     $directory = Split-Path -Parent $Executable
+    $watched = @(
+        $Executable,
+        (Join-Path $directory 'winc-pty.exe'),
+        (Join-Path $directory 'OpenConsole.exe'),
+        (Join-Path $directory 'conpty.dll')
+    )
+    Wait-Unlocked $directory $watched
     # The package was verified when it was downloaded and has sat in the temporary directory
     # since. Open it without write or delete sharing, check it is still those bytes, and keep
     # it open until the installer has finished: nothing can replace it after this check.
-    $held = [IO.File]::Open($Setup, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    if (-not $Expected -or (Get-Sha256 $held) -ne $Expected) {
-        throw 'the update package changed after it was verified'
-    }
+    $held = Open-VerifiedUpdatePackage $Setup $Expected
     $before = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
     if ($Installer -eq 'msi') {
         $parameters = @{
@@ -44,21 +106,33 @@ try {
         $process = Start-Process -FilePath $Setup -ArgumentList "/S /D=$directory" -Wait -PassThru
     }
     if ($process.ExitCode -notin @(0, 1641, 3010)) { throw "installer failed with $($process.ExitCode)" }
-    # The silent NSIS installer skips a file that is still in use and reports success all the
-    # same. Windows Installer replaces such a file at the next restart and reports 1641 or 3010.
+    # Silent NSIS installers can report success without replacing a locked winc.exe, and either
+    # installer can exit 1641/3010 when replacement is deferred until reboot. A same-version MSI
+    # maintenance run exits 0 without touching files, so only fail exit-0 unchanged for NSIS.
     $after = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
-    if ($Installer -ne 'msi' -and $process.ExitCode -eq 0 -and $after -eq $before) {
-        throw 'the installer left the application unchanged'
+    if ($after -eq $before) {
+        if ($process.ExitCode -in @(1641, 3010)) {
+            throw "installer requires a Windows restart (exit $($process.ExitCode))"
+        }
+        if ($Installer -ne 'msi') {
+            throw 'the installer left the application unchanged'
+        }
     }
-    $held.Dispose()
+    Remove-UpdatePackage $held $Setup
+    $held = $null
+    if ($Log) { Remove-Item -LiteralPath $Log -Force -ErrorAction SilentlyContinue }
     if ($Relaunch -eq '1') { Start-Process -FilePath $Executable -WorkingDirectory $directory }
     exit 0
 } catch {
-    if ($held) { $held.Dispose() }
+    Remove-UpdatePackage $held $Setup
     # Writing the log must not replace the error being reported: `$Setup` is empty when the
     # caller passed no environment variables, and `Split-Path -Parent $null` would throw here.
     if ($Log) {
-        try { $_ | Out-String | Set-Content -Path $Log -ErrorAction Stop }
+        try {
+            $summary = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { ($_ | Out-String).Trim() }
+            $detail = $_ | Out-String
+            "$summary`r`n$detail" | Set-Content -LiteralPath $Log -Encoding UTF8 -ErrorAction Stop
+        }
         catch { Write-Error "could not write $Log" -ErrorAction Continue }
     }
     # The user asked for the application to come back: start the copy that is still installed.

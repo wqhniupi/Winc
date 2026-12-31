@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::{Json, compare_versions};
 
@@ -14,10 +15,13 @@ use variables::plugin_files;
 
 mod arguments;
 pub mod authoring;
+mod categories;
 mod command;
 mod constraints;
+mod debugger;
 mod dialogs;
 mod discover;
+mod file_icons;
 mod git;
 mod icons;
 mod inputs;
@@ -26,19 +30,24 @@ pub(crate) mod issue;
 pub mod keys;
 mod languages;
 mod locales;
+mod main;
 mod permissions;
+mod pickers;
 mod platforms;
 mod problem_pattern;
 mod requires;
 mod scope;
+mod server;
 mod settings;
 mod snippets;
 mod variables;
 mod when;
 
 pub use arguments::{Flag, MAX_FLAG_ITEMS};
-pub use command::{Command, CommandOutput, CommandSave, CommandStdin, MAX_CONFIRM_CHARS};
+pub use categories::Category;
+pub use command::{Command, CommandOutput, CommandSave, CommandStdin, MAX_CONFIRM_CHARS, Split};
 pub use constraints::{Constraints, TextPattern, Violation, check_global_path};
+pub use debugger::{Debugger, Interpreter};
 pub use dialogs::{
     Dialog, DialogButtonRow, DialogField, DialogFooter, DialogFooterButton, MAX_DIALOG_FIELDS,
     MAX_DIALOG_FOOTER_RIGHT, MAX_DIALOGS,
@@ -46,6 +55,9 @@ pub use dialogs::{
 pub use discover::{
     Browse, Discover, MAX_CHOICE_CHARS, MAX_DISCOVER_PATTERNS, MAX_DISCOVERED, SystemList,
     SystemText, glob_matches, parse_discovered_line,
+};
+pub use file_icons::{
+    AgentIcon, DirectoryIcon, FileIcon, MAX_AGENT_NAME, MAX_FILE_ICON_NAMES, agent_name,
 };
 pub use git::{PluginGitUrlError, valid_git_url, validate_git_url};
 pub use icons::BUILTIN_ICONS;
@@ -58,14 +70,23 @@ pub use locales::{
     LocaleTable, LocaleTables, MAX_LOCALE_BYTES, MAX_LOCALE_FILES, fallback_tags, locale_reference,
     locale_tag_from_file_name, parse_locale_table, parse_locale_tag,
 };
-pub use permissions::{
-    Permission, changes_program_lookup, permits, permits_direct, permits_tool, plain_program,
-    windows_program,
+pub use main::{
+    Arch, Binary, BinaryEntry, CompletionSpec, FormattingSpec, MAX_COMPLETION_TRIGGERS,
+    MAX_DOCUMENT_LANGUAGES, MAX_PAGE_OPENS, MAX_PAGES, MainEntry, MainProcess, Page, Preview,
 };
+pub use permissions::{
+    Permission, changes_program_lookup, changes_tool_setup, permits, permits_direct, permits_tool,
+    plain_program, windows_program,
+};
+pub use pickers::{MAX_PICKER_PROVIDERS, MAX_TRIGGER_CHARS, PickerProvider};
 pub use platforms::{Platform, Platforms};
 pub use problem_pattern::{ProblemMatch, ProblemPattern};
 pub use requires::{
     MAX_REQUIREMENT_MESSAGE_CHARS, MAX_REQUIREMENTS, Requirement, Wanted, merged, setting_program,
+};
+pub use server::{
+    Companion, Loads, NpmPackage, PROJECT_PYTHON, Peer, RootMarkers, RootPick, SERVER_PACKAGE,
+    Server, ServerInstall, Servers, fill, server_name,
 };
 pub(crate) use settings::valid_key;
 pub use settings::{Setting, SettingType, expand_home, setting_text};
@@ -92,6 +113,8 @@ pub struct Plugin {
     pub winc: String,
     /// 插件说明。
     pub description: String,
+    /// 作者声明的分类，按界面显示的顺序排列且不重复，未声明时为空。
+    pub categories: Vec<Category>,
     /// 声明的权限。
     pub permissions: Vec<Permission>,
     /// 当前 Winc 版本是否满足要求。
@@ -102,10 +125,18 @@ pub struct Plugin {
     pub requires: Vec<Requirement>,
     /// 相对于插件目录的主题文件。
     pub themes: Vec<PathBuf>,
+    /// 插件提供的界面语言包声明。
+    pub localizations: Vec<PluginLocalization>,
     /// 语言新增的文件类型。
     pub languages: Vec<FileTypes>,
     /// 新增语言的声明。
     pub definitions: Vec<PluginLanguage>,
+    /// 文件图标。
+    pub file_icons: Vec<FileIcon>,
+    /// 目录图标。
+    pub directory_icons: Vec<DirectoryIcon>,
+    /// 终端标签上按程序名匹配的图标。
+    pub agent_icons: Vec<AgentIcon>,
     /// 相对于插件目录的共用语法片段文件。
     pub grammar_fragments: Vec<PathBuf>,
     /// 插件声明的设置。
@@ -114,6 +145,8 @@ pub struct Plugin {
     pub inputs: Vec<Input>,
     /// 语言服务器命令。
     pub language_servers: Vec<Tool>,
+    /// 调试适配器的命令。
+    pub debuggers: Vec<Tool>,
     /// 格式化命令。
     pub formatters: Vec<Tool>,
     /// 修复命令。
@@ -130,8 +163,41 @@ pub struct Plugin {
     pub commands: Vec<Command>,
     /// 插件声明的模态对话框。
     pub dialogs: Vec<Dialog>,
+    /// 代码插件的主进程，未声明或无效时为 `None`。
+    pub main: Option<MainProcess>,
+    /// 由主进程绘制的页面，没有有效的 `main` 时为空。
+    pub pages: Vec<Page>,
+    /// 快速打开面板的来源。
+    pub pickers: Vec<PickerProvider>,
     /// 被忽略的清单项及其原因。
     pub problems: Vec<String>,
+}
+
+/// 插件提供的界面语言包声明（`contributes.localizations`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLocalization {
+    /// 规范化后的 BCP 47 语言标签（如 `pt-BR`、`ja`）。
+    pub id: String,
+    /// 以该语言自身书写的显示名称（如 `Português (Brasil)`）。
+    pub name: String,
+    /// 相对于插件目录的 `.ftl` 文件或包含 `.ftl` 文件的目录路径。
+    pub path: PathBuf,
+}
+
+impl PluginLocalization {
+    fn parse(item: &Json, notes: &mut Vec<Issue>) -> Result<Self, Issue> {
+        if item.as_object().is_none() {
+            return Err(Reason::Type(Expected::Object).into());
+        }
+        notes.extend(unknown_keys(item, keys::LOCALIZATION_FIELDS));
+        let raw_id = text_field(item, "id")?;
+        let Some(id) = winc_i18n::Locale::normalize_tag(&raw_id) else {
+            return Err(Issue::from(Reason::BadLanguage(raw_id)).at("id"));
+        };
+        let name = text_field(item, "name")?;
+        let path = plugin_path(issue::required(item, "path")?).map_err(|issue| issue.at("path"))?;
+        Ok(Self { id, name, path })
+    }
 }
 
 /// 一种语言可识别的扩展名和文件名。
@@ -165,6 +231,10 @@ pub struct Tool {
     pub local_bin: Option<Vec<String>>,
     /// 使用该工具的条件，只含 `settings`。
     pub when: When,
+    /// 语言服务器的其余声明，其他条目为 `None`。
+    pub server: Option<Arc<Server>>,
+    /// 调试适配器的其余声明，其他条目为 `None`。
+    pub debugger: Option<Arc<Debugger>>,
 }
 
 impl Plugin {
@@ -231,18 +301,8 @@ impl Plugin {
         if root.as_object().is_none() {
             return Err(fatal(Reason::RootNotObject.into()));
         }
-        for issue in unknown_keys(root, keys::ROOT_FIELDS) {
-            report.top(issue, false);
-        }
-        if let Some(version) = root.get("manifestVersion")
-            && version.as_number() != Some(1.0)
-        {
-            return Err(fatal(
-                Issue::from(Reason::NotOneOf(version.compact(), &["1"])).at("manifestVersion"),
-            ));
-        }
-        issue::optional_choice(root, "type", &["declarative"]).map_err(fatal)?;
-        issue::optional_text(root, "license").map_err(fatal)?;
+        // 先校验最小标识与 `winc` 兼容范围：面向新版 Winc 的清单即使包含新版字段或权限，
+        // 也应判定为不兼容而非损坏。
         let id = text_field(root, "id").map_err(fatal)?;
         if !valid_id(&id) {
             return Err(fatal(Issue::from(Reason::BadPluginId(id)).at("id")));
@@ -258,6 +318,73 @@ impl Plugin {
         let Some(compatible) = in_range(winc_version, &winc) else {
             return Err(fatal(Issue::from(Reason::BadRange(winc)).at("winc")));
         };
+        if !compatible {
+            let description = root
+                .get("description")
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default();
+            return Ok(Self {
+                id,
+                name,
+                version,
+                winc,
+                description,
+                categories: Vec::new(),
+                permissions: Vec::new(),
+                compatible: false,
+                platforms: Platforms::ALL,
+                requires: Vec::new(),
+                themes: Vec::new(),
+                localizations: Vec::new(),
+                languages: Vec::new(),
+                definitions: Vec::new(),
+                file_icons: Vec::new(),
+                directory_icons: Vec::new(),
+                agent_icons: Vec::new(),
+                grammar_fragments: Vec::new(),
+                settings: Vec::new(),
+                inputs: Vec::new(),
+                language_servers: Vec::new(),
+                debuggers: Vec::new(),
+                formatters: Vec::new(),
+                fixers: Vec::new(),
+                snippets: Vec::new(),
+                keybindings: Vec::new(),
+                commands: Vec::new(),
+                menus: Vec::new(),
+                buttons: Vec::new(),
+                dialogs: Vec::new(),
+                main: None,
+                pages: Vec::new(),
+                pickers: Vec::new(),
+                problems: Vec::new(),
+            });
+        }
+        for issue in unknown_keys(root, keys::ROOT_FIELDS) {
+            report.top(issue, false);
+        }
+        if let Some(version) = root.get("manifestVersion")
+            && version.as_number() != Some(1.0)
+        {
+            return Err(fatal(
+                Issue::from(Reason::NotOneOf(version.compact(), &["1"])).at("manifestVersion"),
+            ));
+        }
+        let kind = issue::optional_choice(root, "type", &["declarative", "code"]).map_err(fatal)?;
+        let main_field = root.get("main");
+        match kind {
+            Some("declarative") if main_field.is_some() => {
+                return Err(fatal(
+                    Issue::from(Reason::NotForType("declarative".to_owned())).at("main"),
+                ));
+            }
+            Some("code") if !main_field.is_some_and(|v| !matches!(v, Json::Null)) => {
+                return Err(fatal(Issue::from(Reason::Requires("main")).at("type")));
+            }
+            _ => {}
+        }
+        issue::optional_text(root, "license").map_err(fatal)?;
         let platforms = Platforms::read(root, Platforms::ALL).map_err(fatal)?;
         let description = optional_string(root, "description").map_err(fatal)?;
         let mut permissions = Vec::new();
@@ -279,17 +406,23 @@ impl Plugin {
             version,
             winc,
             description,
+            categories: categories::read(root, report),
             permissions,
             compatible,
             platforms,
             requires: Vec::new(),
             themes: Vec::new(),
+            localizations: Vec::new(),
             languages: Vec::new(),
             definitions: Vec::new(),
+            file_icons: Vec::new(),
+            directory_icons: Vec::new(),
+            agent_icons: Vec::new(),
             grammar_fragments: Vec::new(),
             settings: Vec::new(),
             inputs: Vec::new(),
             language_servers: Vec::new(),
+            debuggers: Vec::new(),
             formatters: Vec::new(),
             fixers: Vec::new(),
             snippets: Vec::new(),
@@ -298,7 +431,22 @@ impl Plugin {
             menus: Vec::new(),
             buttons: Vec::new(),
             dialogs: Vec::new(),
+            main: None,
+            pages: Vec::new(),
+            pickers: Vec::new(),
             problems: Vec::new(),
+        };
+        plugin.main = match main::read(root, &plugin, report) {
+            Ok(Some(main)) => Some(main),
+            Ok(None) if kind == Some("code") => {
+                return Err(fatal(Issue::from(Reason::Requires("main")).at("type")));
+            }
+            Ok(None) => None,
+            Err(issue) if kind == Some("code") => return Err(fatal(issue)),
+            Err(issue) => {
+                report.top(issue, true);
+                None
+            }
         };
         let named = problem_pattern::parse_named(root.get("problemPatterns"), report);
         if let Some(contributes) = root.get("contributes") {
@@ -328,6 +476,11 @@ impl Plugin {
                 }
             });
         }
+        if let Some(main) = &plugin.main {
+            plugin
+                .permissions
+                .push(main.activation_permission(&plugin.pages));
+        }
         Ok(plugin)
     }
 
@@ -343,6 +496,12 @@ impl Plugin {
         }
         let path = |item: &Json, _: &mut Vec<Issue>| plugin_path(item);
         self.themes = items(contributes, "themes", report, path);
+        self.localizations = items(
+            contributes,
+            "localizations",
+            report,
+            PluginLocalization::parse,
+        );
         self.grammar_fragments = items(contributes, "grammarFragments", report, path);
         for entry in items(contributes, "languages", report, languages::parse) {
             match entry {
@@ -350,6 +509,16 @@ impl Plugin {
                 languages::Entry::Definition(definition) => self.definitions.push(*definition),
             }
         }
+        let mut taken = file_icons::Taken::default();
+        self.file_icons = items(contributes, "fileIcons", report, |item, notes| {
+            FileIcon::parse(item, &mut taken, notes)
+        });
+        self.directory_icons = items(contributes, "directoryIcons", report, |item, notes| {
+            DirectoryIcon::parse(item, &mut taken, notes)
+        });
+        self.agent_icons = items(contributes, "agentIcons", report, |item, notes| {
+            AgentIcon::parse(item, &mut taken, notes)
+        });
         let mut setting_keys = std::collections::BTreeSet::new();
         self.settings = items(contributes, "settings", report, |item, notes| {
             let setting = Setting::parse(item, notes)?;
@@ -365,6 +534,7 @@ impl Plugin {
             settings: &[],
             inputs: &[],
             problem_patterns: named,
+            picker: false,
         };
         discover_commands(
             (contributes, "settings", report),
@@ -374,6 +544,7 @@ impl Plugin {
                 discover::parse_commands(discover, &Scope { settings, ..base }, notes)
             },
         );
+        setting_conditions(contributes, report, &mut settings);
         let mut input_keys = std::collections::BTreeSet::new();
         let mut count = 0;
         self.inputs = items(contributes, "inputs", report, |item, notes| {
@@ -409,16 +580,23 @@ impl Plugin {
             settings: &self.settings,
             inputs: &self.inputs,
             problem_patterns: named,
+            picker: false,
         };
         let tool = |kind, fields| {
             move |item: &Json, notes: &mut Vec<Issue>| tool(item, &scope, kind, fields, notes)
         };
-        let language_servers = items(
-            contributes,
-            "languageServers",
-            report,
-            tool(ToolKind::Server, keys::SERVER_FIELDS),
-        );
+        let language_servers = items(contributes, "languageServers", report, |item, notes| {
+            server::parse(item, &scope, notes)
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        let debuggers = items(contributes, "debuggers", report, |item, notes| {
+            debugger::parse(item, &scope, notes)
+        })
+        .into_iter()
+        .flatten()
+        .collect();
         let formatters = items(
             contributes,
             "formatters",
@@ -440,11 +618,20 @@ impl Plugin {
         .collect();
         // 运行命令或打开对话框的条目在命令与对话框之后读取，以便识别指向无效条目的目标。
         let dialogs = dialogs::parse_all(contributes, (&scope, &self.id), report);
+        let pages = main::parse_pages(contributes, self.main.is_some(), report);
+        let pickers = pickers::parse_all(contributes, &scope, report);
         let invalid = report.invalid_names();
         let plugin = self.id.as_str();
+        let own = main::Own {
+            plugin,
+            main: self.main.is_some(),
+            pages: &pages,
+            pickers: &pickers,
+        };
         let keybindings = items(contributes, "keybindings", report, |item, notes| {
             let binding = Keybinding::parse(item, &scope, notes)?;
             item_target(item, plugin, &invalid)?;
+            own.check(&binding.target)?;
             Ok(binding)
         });
         let mut entry = 0..;
@@ -452,6 +639,7 @@ impl Plugin {
             let at = entry.next().unwrap_or_default();
             let menu = Menu::parse(item, &scope, notes)?;
             item_target(item, plugin, &invalid)?;
+            own.check(&menu.target)?;
             Ok(Menu { entry: at, ..menu })
         });
         let mut entry = 0..;
@@ -459,12 +647,14 @@ impl Plugin {
             let at = entry.next().unwrap_or_default();
             let button = Button::parse(item, &scope, notes)?;
             item_target(item, plugin, &invalid)?;
+            own.check(&button.target)?;
             Ok(Button {
                 entry: at,
                 ..button
             })
         });
         self.language_servers = language_servers;
+        self.debuggers = debuggers;
         self.formatters = formatters;
         self.fixers = fixers;
         self.snippets = snippets;
@@ -473,6 +663,8 @@ impl Plugin {
         self.menus = menus;
         self.buttons = buttons;
         self.dialogs = dialogs;
+        self.pages = pages;
+        self.pickers = pickers;
         self.qualify_local_commands();
     }
 
@@ -526,12 +718,22 @@ impl Plugin {
         keys.chain(menus).chain(buttons).chain(commands).chain(rows)
     }
 
-    /// 返回命令、列出候选值的命令和进程权限以 `${plugin:dir}/` 引用的插件内路径，相对于插件
-    /// 目录，按路径排序且不重复。
+    /// 返回主进程的相对入口和各命令、进程权限以 `${plugin:dir}/` 引用的插件内路径。
+    /// 路径相对于插件目录，按路径排序且不重复。
     ///
     /// 路径含有其他变量、不是有效的相对路径或某一段以 `.` 开头时不返回。路径可能是文件，也可能是
     /// 目录。
     pub fn command_files(&self) -> Vec<PathBuf> {
+        self.command_files_with(|_, _| {})
+    }
+
+    /// 返回快速打开面板各来源列出候选项的命令和选中后运行的命令。
+    pub fn picker_commands(&self) -> impl Iterator<Item = &Command> {
+        (self.pickers.iter()).flat_map(|picker| picker.commands.iter().chain(&picker.accept))
+    }
+
+    /// 同 `Self::command_files`，并传出入口路径和类型，供调用方核对目录入口和未打包的候选文件。
+    pub fn command_files_with(&self, mut entry: impl FnMut(&str, MainEntry)) -> Vec<PathBuf> {
         let discovered = (self
             .settings
             .iter()
@@ -543,20 +745,34 @@ impl Plugin {
         )
         .flat_map(|discover| &discover.commands);
         let mut files = BTreeSet::new();
-        for command in self.commands.iter().chain(discovered) {
-            files.extend(plugin_files(&command.run.command, command.shell));
+        let mut collect = |line: &str, shell| {
+            files.extend(plugin_files(line, shell).into_iter().map(PathBuf::from));
+        };
+        let picked = self.picker_commands();
+        for command in self.commands.iter().chain(discovered).chain(picked) {
+            collect(&command.run.command, command.shell);
             for arg in &command.run.args {
-                files.extend(plugin_files(arg, false));
+                collect(arg, false);
             }
         }
         for permission in &self.permissions {
             if let Permission::Invocation { command, args } = permission {
                 for word in std::iter::once(command).chain(args) {
-                    files.extend(plugin_files(word, false));
+                    collect(word, false);
                 }
             }
         }
-        files.into_iter().map(PathBuf::from).collect()
+        if let Some(main) = &self.main {
+            let lines = main.commands.iter().map(|(_, line)| line);
+            for line in lines.chain(main.commands.is_empty().then_some(&main.command)) {
+                files.extend(
+                    main::command_files(line, &mut entry)
+                        .into_iter()
+                        .map(PathBuf::from),
+                );
+            }
+        }
+        files.into_iter().collect()
     }
 
     /// 按界面语言 `locale` 和翻译表集合解析清单中的全部可本地化字段。
@@ -758,17 +974,25 @@ pub(crate) fn invalid_target(
     invalid: &[(Declared, String, String)],
 ) -> Option<Reason> {
     let local = |id: &str| Some(id.strip_prefix(plugin)?.strip_prefix('.')?.to_owned());
-    let (kind, id) = match target.strip_prefix("dialog:") {
-        Some(id) => (Declared::Dialog, local(id)?),
-        None if target.starts_with("snippet:") => return None,
-        None => (
+    let (kind, id) = if let Some(id) = target.strip_prefix("dialog:") {
+        (Declared::Dialog, local(id)?)
+    } else if let Some(id) = target.strip_prefix("page:") {
+        (Declared::Page, local(id)?)
+    } else if let Some(id) = target.strip_prefix("picker:") {
+        (Declared::Picker, local(id)?)
+    } else if target.starts_with("snippet:") || target.starts_with("main:") {
+        return None;
+    } else {
+        (
             Declared::Command,
             local(target).unwrap_or_else(|| target.to_owned()),
-        ),
+        )
     };
     let (_, _, entry) = (invalid.iter()).find(|(own, name, _)| *own == kind && *name == id)?;
     Some(match kind {
         Declared::Dialog => Reason::InvalidDialog(target.to_owned(), entry.clone()),
+        Declared::Page => Reason::InvalidPage(target.to_owned(), entry.clone()),
+        Declared::Picker => Reason::InvalidPicker(target.to_owned(), entry.clone()),
         _ => Reason::InvalidCommand(target.to_owned(), entry.clone()),
     })
 }
@@ -786,6 +1010,35 @@ fn item_target(
     match invalid_target(target, plugin, invalid) {
         Some(reason) => Err(Issue::from(reason).at("command")),
         None => Ok(()),
+    }
+}
+
+/// 检查各设置 `when` 中引用的设置与取值；无效的设置去掉。
+fn setting_conditions(contributes: &Json, report: &mut Report, settings: &mut Vec<Setting>) {
+    let listed = contributes.get("settings").and_then(Json::as_array);
+    loop {
+        let failed = (0..settings.len()).find_map(|index| {
+            settings[index]
+                .when
+                .check_settings_for(settings, Some(&settings[index].key))
+                .map_err(|issue| issue.at("when"))
+                .err()
+                .map(|issue| (index, issue))
+        });
+        let Some((index, issue)) = failed else {
+            break;
+        };
+        let key = settings[index].key.clone();
+        let found = (listed.into_iter().flatten().enumerate())
+            .find(|(_, item)| item.get("key").and_then(Json::as_str) == Some(key.as_str()));
+        match found {
+            Some((at, item)) => {
+                report.entry("settings", at, item, issue, true);
+                report.withdraw("settings", at, item);
+            }
+            None => report.top(issue.at("settings").at("contributes"), true),
+        }
+        settings.remove(index);
     }
 }
 
@@ -905,7 +1158,12 @@ fn tool(
     notes: &mut Vec<Issue>,
 ) -> Result<Tool, Issue> {
     notes.extend(unknown_keys(item, fields));
-    let language = language_field(item, "language")?;
+    // 语言服务器的 `languages` 由调用方读取。
+    let language = if fields.contains(&"languages") && item.get("languages").is_some() {
+        String::new()
+    } else {
+        language_field(item, "language")?
+    };
     let mut command = text_field(item, "command")?;
     let mut env = Vec::new();
     if kind == ToolKind::Server {
@@ -918,15 +1176,7 @@ fn tool(
             }
             command = crate::lsp_command::literal_line(&command, &args);
         }
-        env = command::environment(item)?;
-        for (key, _) in &env {
-            if changes_program_lookup(key) && !scope.permissions.contains(&Permission::Process) {
-                return Err(Issue::from(Reason::LookupEnv(key.clone()))
-                    .at(key)
-                    .at("env")
-                    .on_key());
-            }
-        }
+        env = tool_env(item, scope)?;
     }
     if kind == ToolKind::Formatter {
         command = command.replace("${file:path}", "{file}");
@@ -943,22 +1193,7 @@ fn tool(
     } else {
         None
     };
-    let local_bin = match item.get("localBin") {
-        Some(_) => {
-            let bins = strings(item, "localBin")?;
-            if bins.len() > MAX_LOCAL_BINS {
-                return Err(Issue::from(Reason::TooMany(MAX_LOCAL_BINS)).at("localBin"));
-            }
-            for (index, bin) in bins.iter().enumerate() {
-                if bin.contains("${") || relative_path(bin).is_none() {
-                    let issue = Issue::from(Reason::BadLocalBin(bin.clone()));
-                    return Err(issue.index(index).at("localBin"));
-                }
-            }
-            Some(bins)
-        }
-        None => None,
-    };
+    let local_bin = local_bins(item)?;
     let when = When::parse_settings(item, notes)?;
     when.check_settings(scope.settings)
         .map_err(|issue| issue.at("when"))?;
@@ -970,7 +1205,40 @@ fn tool(
         format_on_save,
         local_bin,
         when,
+        server: None,
+        debugger: None,
     })
+}
+
+/// 读取语言服务器或调试适配器的环境变量。改变程序查找方式的变量须有 `process` 权限。
+fn tool_env(item: &Json, scope: &Scope<'_>) -> Result<Vec<(String, String)>, Issue> {
+    let env = command::environment(item)?;
+    let broad = scope.permissions.contains(&Permission::Process);
+    match (env.iter()).find(|(key, _)| !broad && changes_program_lookup(key)) {
+        Some((key, _)) => Err(Issue::from(Reason::LookupEnv(key.clone()))
+            .at(key)
+            .at("env")
+            .on_key()),
+        None => Ok(env),
+    }
+}
+
+/// 读取工具的 `localBin`，没有写时返回 `None`。
+fn local_bins(item: &Json) -> Result<Option<Vec<String>>, Issue> {
+    if item.get("localBin").is_none() {
+        return Ok(None);
+    }
+    let bins = strings(item, "localBin")?;
+    if bins.len() > MAX_LOCAL_BINS {
+        return Err(Issue::from(Reason::TooMany(MAX_LOCAL_BINS)).at("localBin"));
+    }
+    for (index, bin) in bins.iter().enumerate() {
+        if bin.contains("${") || relative_path(bin).is_none() {
+            let issue = Issue::from(Reason::BadLocalBin(bin.clone()));
+            return Err(issue.index(index).at("localBin"));
+        }
+    }
+    Ok(Some(bins))
 }
 
 /// 工具 `localBin` 最多列出的目录数。

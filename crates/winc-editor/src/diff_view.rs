@@ -20,7 +20,9 @@ use crate::editing::folding::line_breaks;
 use crate::editing::scopes::{self, FoldRange, Scope, ScopeMemo};
 pub use crate::git::{BlameSource, BlameVersion};
 
+mod inline;
 mod layout;
+pub use inline::{InlineMarks, inline_marks, mark_span, marks_cover_line};
 
 /// 改动前后各自保留的未改动行数（行）。
 ///
@@ -28,12 +30,6 @@ mod layout;
 /// 内容显示的行数随之增加，折叠节省的显示行变少。作用范围是每段改动两侧的未改动内容，只影响折叠
 /// 后显示的行数，不参与两侧对齐的计算。
 pub const CONTEXT: usize = 4;
-/// 一段改动任一侧超过该行数（行，200）时不再按词比较。
-///
-/// 改动段较长时通常整段都已改动，逐词标记不再有区分度，只标记整行即可。数值取自调参：逐词比较的
-/// 耗时随改动段的行数增长，行数越多，每次重新比较所需的时间越长。
-const INLINE_LIMIT: usize = 200;
-
 /// 自动换行的行数上限（行）：任一侧的行数超过该值时不自动换行。
 ///
 /// 依据实测：整篇断行约每 20 万行耗时 115 ms，每次编辑都要重新断行，行数更多时输入出现明显延迟。
@@ -72,9 +68,19 @@ impl DiffSide {
         path: Option<PathBuf>,
         language: &'static Language,
     ) -> DiffSide {
+        Self::from_rope(title, Rope::from_str(text), path, language)
+    }
+
+    /// 已有文档快照时直接复用文本，避免先拼接成字符串再拆分。
+    pub fn from_rope(
+        title: impl Into<String>,
+        text: Rope,
+        path: Option<PathBuf>,
+        language: &'static Language,
+    ) -> DiffSide {
         DiffSide {
             title: title.into(),
-            text: Rope::from_str(text),
+            text,
             path,
             missing: false,
             blame: None,
@@ -136,11 +142,19 @@ impl DiffSide {
 
     /// 返回包含第 `line` 行的块的层数，即该行显示在固定行下方时顶部固定的行数。
     pub fn scope_depth(&mut self, line: usize, tab_width: usize) -> usize {
+        if line >= self.text.len_lines() {
+            return 0;
+        }
+        let settled = (self.highlighter).prepare(&self.text, line);
         let language = self.highlighter.language();
         let (text, highlighter) = (&self.text, &mut self.highlighter);
         let mut quoted = |line| starts_quoted(highlighter, text, line);
-        let memo = self.sticky_memo.get(self.revision, tab_width);
-        scopes::depth(text, language, line, tab_width, &mut quoted, memo)
+        let memo = self.sticky_memo.records(self.revision, tab_width);
+        let depth = scopes::depth(text, language, line, tab_width, &mut quoted, memo);
+        if !settled {
+            self.sticky_memo.discard();
+        }
+        depth
     }
 }
 
@@ -170,56 +184,6 @@ pub enum SideRow {
     },
 }
 
-/// 改动 `marks`（按位置排列）是否覆盖行 `chars` 中的全部非空白字符。
-///
-/// 整行都已改动时逐词标记不再有区分度，只绘制行底色即可。没有非空白字符时返回 `false`。
-pub fn marks_cover_line(chars: &[char], marks: &[Range<usize>]) -> bool {
-    let first = chars.iter().position(|c| !c.is_whitespace());
-    let last = chars.iter().rposition(|c| !c.is_whitespace());
-    let (Some(first), Some(last)) = (first, last) else {
-        return false;
-    };
-    // 标记按位置排列，单次遍历即可完成：一行最多 `MAX_LINE_CHARS` 个字符，每次绘制都要判断。
-    let mut marks = marks.iter();
-    let mut mark = marks.next();
-    for (i, c) in chars.iter().enumerate().take(last + 1).skip(first) {
-        if c.is_whitespace() {
-            continue;
-        }
-        while mark.is_some_and(|m| m.end <= i) {
-            mark = marks.next();
-        }
-        if !mark.is_some_and(|m| m.contains(&i)) {
-            return false;
-        }
-    }
-    true
-}
-
-/// 返回改动 `mark` 在行 `chars` 中实际绘制的字符区间；没有可绘制的部分时返回 `None`。
-///
-/// 改动含非空白字符时去掉首尾的空白，底色只衬在文字下面，不拖着相邻的空白；只含空白的改动
-/// （新增、删除了空格或缩进）原样绘制，否则这类改动没有任何标记。区间超出行尾的部分截去。
-pub fn mark_span(chars: &[char], mark: &Range<usize>) -> Option<Range<usize>> {
-    let end = mark.end.min(chars.len());
-    let text = chars.get(mark.start..end)?;
-    let first = text.iter().position(|c| !c.is_whitespace());
-    let last = text.iter().rposition(|c| !c.is_whitespace());
-    match first.zip(last) {
-        Some((first, last)) => Some(mark.start + first..mark.start + last + 1),
-        None => (!text.is_empty()).then_some(mark.start..end),
-    }
-}
-
-/// 一段改动中两侧逐行的逐词标记：`old[i]` 是该段改动左侧第 `i` 行中改动的字符区间。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InlineMarks {
-    /// 左侧每一行中改动的字符区间（字符偏移，从行首起）。
-    pub old: Vec<Vec<Range<usize>>>,
-    /// 右侧每一行中改动的字符区间。
-    pub new: Vec<Vec<Range<usize>>>,
-}
-
 /// 左侧的下标（`old` 一侧）。
 pub const LEFT: usize = 0;
 /// 右侧的下标（`new` 一侧）。
@@ -244,22 +208,12 @@ impl Compared {
 
     /// 比较 `old` 和 `new`，`indent_heuristic` 为真时按缩进启发式切分纯新增/纯删除。
     ///
-    /// 按块提交用的 key 直接由比较时切分的行计算（切分方式同 `diff::pick_changes`），不必把每段
-    /// 改动的每一行另行复制为 `String`。
+    /// 按块提交用的键与行区间由 [`diff::keyed_hunks`] 一并计算。
     pub fn new_with(old: &Rope, new: &Rope, indent_heuristic: bool) -> Compared {
         let (a, b) = (old.to_string(), new.to_string());
-        let hunks = diff::line_hunks_with(&a, &b, indent_heuristic);
-        let inline = hunks.iter().map(|h| inline_marks(old, new, h)).collect();
         let (la, lb) = (diff::lines(&a), diff::lines(&b));
-        let keys = hunks
-            .iter()
-            .map(|h| {
-                diff::hunk_key(
-                    la[h.old.clone()].iter().copied(),
-                    lb[h.new.clone()].iter().copied(),
-                )
-            })
-            .collect();
+        let (hunks, keys): (Vec<_>, _) = diff::keyed_hunks(&la, &lb, indent_heuristic).unzip();
+        let inline = hunks.iter().map(|h| inline_marks(old, new, h)).collect();
         Compared {
             hunks,
             inline,
@@ -455,7 +409,8 @@ pub struct DiffView {
     pub blamed: [bool; 2],
     /// 并排时两侧是否按改动对齐（见 [`UnifiedMap::aligned_pos`]），而不是在视口中线对齐。
     ///
-    /// 多个文件的差异上下排在一起时用：每段改动在较短的一侧留空，整段内容不随滚动错位。
+    /// 每段改动在较短的一侧留空，整段内容不随滚动错位。多个文件的差异上下排在一起时总是如此，
+    /// 单个文件的差异按设置（[`crate::Editor::diff_aligned`]）；[`DiffView::inherit`] 不沿用。
     pub aligned: bool,
     /// 图片文件的并排预览：两侧是修改前后的图片；文字差异时为 `None`。
     pub image: Option<Box<ImageDiff>>,
@@ -639,12 +594,16 @@ impl DiffView {
             }
             return;
         }
-        self.editing = old.editing;
+        self.editing = old.editing.filter(|&side| {
+            self.side(side).path == old.side(side).path
+                && self.editable_path(side) == old.editable_path(side)
+        });
         self.pinned.clone_from(&old.pinned);
-        // 选区所在一侧的文本未变（例如 `HEAD` 未变）时选区仍然有效。
-        self.read_selection = old
-            .read_selection
-            .filter(|s| self.side(s.side).text == old.side(s.side).text);
+        // 选区所在一侧的文件和文本都未变时，选区仍然有效。
+        self.read_selection = old.read_selection.filter(|s| {
+            self.side(s.side).path == old.side(s.side).path
+                && self.side(s.side).text == old.side(s.side).text
+        });
         if self.repo_path.is_none() {
             self.repo_path.clone_from(&old.repo_path);
         }
@@ -801,8 +760,12 @@ impl DiffView {
 
     /// 返回指定字符在差异显示行中的定点位置。
     pub fn row_x_units(&self, side: usize, line: usize, col: usize, tab_width: usize) -> usize {
+        let text = &self.side(side).text;
+        if line >= text.len_lines() {
+            return 0;
+        }
         let breaks = self.breaks(side, line);
-        let slice = self.side(side).text.line(line);
+        let slice = text.line(line);
         winc_core::wrap::row_units(
             slice,
             &breaks,
@@ -837,6 +800,9 @@ impl DiffView {
         if self.unified {
             return self.unified_row_at(side, pos);
         }
+        if self.aligned {
+            return self.aligned_row_at(side, pos);
+        }
         // 分段点按滚动位置排序：二分查找第一个不小于 `pos` 的分段点，在它与前一个之间插值。
         let i = self.knots.partition_point(|k| k.0 < pos);
         let from = self.knot(side, i);
@@ -866,6 +832,9 @@ impl DiffView {
         if self.unified {
             return self.unified_map().pos_of(side, row);
         }
+        if self.aligned {
+            return self.unified_map().aligned_pos(side, row);
+        }
         // 每一侧的显示行同样随分段点递增：二分查找第一个不小于 `row` 的分段点。
         let i = self.knots.partition_point(|k| k.1[side] < row);
         let from = self.knot(side, i);
@@ -884,8 +853,7 @@ impl DiffView {
     /// 两侧在同一对齐点上对齐：滚过半屏后对齐点位于视图中间；距开头不足半屏时对齐点随之上移，
     /// 位于开头时对齐点在顶边，两侧都停在第一行。
     pub fn side_scroll(&self, side: usize, pos: f64, visible: f64) -> f64 {
-        // 单栏只有一列，无需对齐两侧。
-        if self.unified {
+        if self.shares_scroll() {
             return self.row_at(side, pos);
         }
         let anchor = pos.min(visible / 2.0).max(0.0);
@@ -897,7 +865,7 @@ impl DiffView {
     ///
     /// 距开头不足半屏时对齐点随滚动移动，没有直接的反算公式，因此改用二分查找。
     pub fn pos_of_top(&self, side: usize, row: f64, visible: f64) -> f64 {
-        if self.unified {
+        if self.shares_scroll() {
             return self.pos_of(side, row);
         }
         let half = visible / 2.0;
@@ -915,6 +883,35 @@ impl DiffView {
             }
         }
         high
+    }
+
+    /// 是否为文字并排且两侧按改动对齐：[`DiffView::aligned`] 在单栏或图片差异时不起作用。
+    pub fn is_aligned(&self) -> bool {
+        self.image.is_none() && self.aligned && !self.unified
+    }
+
+    /// 两侧是否共用滚动位置：单栏只有一列，按改动对齐时两侧同高，都不在视图中线对齐。
+    ///
+    /// 此时一行到顶边的距离是 [`DiffView::pos_of`] 与滚动位置之差，包括其间留空的行。
+    pub fn shares_scroll(&self) -> bool {
+        self.is_unified() || self.is_aligned()
+    }
+
+    /// 返回滚动位置 `pos` 处有行的一侧，两侧都有时为右侧。
+    ///
+    /// 例如一段改动左侧 10 行、右侧 3 行：并排时后 7 行只有左侧有。
+    pub fn side_at(&self, pos: f64) -> usize {
+        if self.is_unified() {
+            return self
+                .unified_row(pos as usize)
+                .map_or(RIGHT, |(side, _)| side);
+        }
+        let i = self.knots.partition_point(|k| k.0 <= pos);
+        let (at, from) = self.knot(RIGHT, i);
+        match self.knots.get(i) {
+            Some((_, to)) if pos - at >= to[RIGHT] - from => LEFT,
+            _ => RIGHT,
+        }
     }
 
     /// 是否单栏显示。
@@ -997,15 +994,54 @@ impl DiffView {
         row + pos - at
     }
 
+    /// 返回两侧按改动对齐时（[`DiffView::aligned`]）滚动位置 `pos` 对应的第 `side` 侧显示行，
+    /// 位于较短一侧的留空处时取该侧的下一行。
+    fn aligned_row_at(&self, side: usize, pos: f64) -> f64 {
+        let i = self.knots.partition_point(|k| k.0 <= pos);
+        let (at, from) = self.knot(side, i);
+        let row = from + pos - at;
+        self.knots.get(i).map_or(row, |(_, to)| row.min(to[side]))
+    }
+
     /// 返回滚动位置为 `pos`、可见 `visible` 行时，距顶边 `below` 行（可以是小数）处对应的
-    /// 第 `side` 侧显示行。
+    /// 第 `side` 侧显示行。按改动对齐时，位于留空处取上下相邻的一行。
     pub fn row_under(&self, side: usize, pos: f64, visible: f64, below: f64) -> usize {
         let row = if self.unified {
             self.row_at(side, (pos + below).floor())
+        } else if self.aligned {
+            return self.aligned_row_under(side, pos, visible, below);
         } else {
             self.side_scroll(side, pos, visible) + below
         };
         row.floor().max(0.0) as usize
+    }
+
+    /// 两侧按改动对齐时的 [`DiffView::row_under`]。
+    ///
+    /// 位于较短一侧的留空处时，在上下相邻的两行中优先取露出的一行，都露出或都没有露出时取较近
+    /// 的一行。下面是折叠行时取上面的一行。
+    fn aligned_row_under(&self, side: usize, pos: f64, visible: f64, below: f64) -> usize {
+        let at = pos + below;
+        let row = self.aligned_row_at(side, at).floor().max(0.0) as usize;
+        let i = self.knots.partition_point(|k| k.0 <= at);
+        let (start, from) = self.knot(side, i);
+        let Some(&(end, to)) = self.knots.get(i) else {
+            return row;
+        };
+        // 留空从该侧在这一段的最后一行之下开始，到这一段的结尾。
+        let gap = start + to[side] - from;
+        let is_line = |row: usize| matches!(self.rows[side].get(row), Some(SideRow::Line { .. }));
+        if at < gap || row == 0 || !is_line(row - 1) {
+            return row;
+        }
+        let (above_shown, below_shown) = (gap > pos, end < pos + visible);
+        let nearer_above = if above_shown == below_shown {
+            at - gap < end - at
+        } else {
+            above_shown
+        };
+        let folded = matches!(self.rows[side].get(row), Some(SideRow::Fold { .. }));
+        if folded || nearer_above { row - 1 } else { row }
     }
 
     /// 计算滚动位置为 `pos`、可见 `visible` 行时左侧的滚动位置，换算方式同
@@ -1107,6 +1143,25 @@ impl DiffView {
         let (a, b) = selection.range;
         let (from, to) = (a.min(b), a.max(b).min(text.len_chars()));
         (from < to).then(|| text.slice(from..to).to_string())
+    }
+
+    /// 返回左侧第 `line` 行在右侧对应的行。
+    ///
+    /// 改动中的行按在该段中的位置对应，超出右侧该段时取其最后一行。右侧删除了该段时取删除处
+    /// 的行。右侧不存在该文件时行号不变。
+    pub fn new_line_of(&self, line: usize) -> usize {
+        if self.new.missing {
+            return line;
+        }
+        let at = self.hunks.partition_point(|h| h.old.end <= line);
+        if let Some(h) = self.hunks.get(at).filter(|h| h.old.contains(&line)) {
+            let last = h.new.end.saturating_sub(1).max(h.new.start);
+            return (h.new.start + line - h.old.start).min(last);
+        }
+        match at.checked_sub(1).map(|i| &self.hunks[i]) {
+            Some(h) => h.new.end + line - h.old.end,
+            None => line,
+        }
     }
 
     /// 返回第 `hunk` 段改动左侧的文本（含换行符），用于把右侧的该段还原。
@@ -1337,25 +1392,9 @@ impl DiffView {
         {
             return units;
         }
-        let units = self.measure_widest_units(rule);
+        let units = self.old.widest_units(rule).max(self.new.widest_units(rule));
         self.widest.set(Some((rule, units)));
         units
-    }
-
-    fn measure_widest_units(&self, rule: text::CellRule) -> usize {
-        let widest = |text: &Rope| {
-            let mut widest = 0;
-            let _ = text.visit_lines(0, text::MAX_LINE_BYTES, |_, _, content| {
-                widest = widest.max(text::text_units(
-                    content.chars().take(MAX_LINE_CHARS),
-                    0,
-                    rule,
-                ));
-                std::ops::ControlFlow::Continue(())
-            });
-            widest
-        };
-        widest(&self.old.text).max(widest(&self.new.text))
     }
 
     /// 把第 `side` 侧第 `line` 行的各段追加到 `rows`。
@@ -1418,66 +1457,6 @@ fn line_total(text: &Rope) -> usize {
     } else {
         count
     }
-}
-
-/// 计算一段改动中两侧逐行的逐词标记；纯新增、纯删除或超过 `INLINE_LIMIT` 行时返回 `None`。
-pub fn inline_marks(old: &Rope, new: &Rope, hunk: &LineHunk) -> Option<InlineMarks> {
-    if hunk.old.is_empty()
-        || hunk.new.is_empty()
-        || hunk.old.len() > INLINE_LIMIT
-        || hunk.new.len() > INLINE_LIMIT
-    {
-        return None;
-    }
-    // 两侧各拼接为一段，换行符同样参与比较，使跨行的改动也能对应。
-    let joined = |text: &Rope, lines: &Range<usize>| -> (String, Vec<usize>) {
-        let mut out = String::new();
-        let mut starts = Vec::with_capacity(lines.len());
-        let mut chars = 0;
-        for line in lines.clone() {
-            starts.push(chars);
-            let content = text.line(line);
-            chars += content.len_chars();
-            out.extend(content.chunks());
-        }
-        (out, starts)
-    };
-    let (a, a_starts) = joined(old, &hunk.old);
-    let (b, b_starts) = joined(new, &hunk.new);
-    let (left, right) = diff::inline_changes(&a, &b);
-
-    // 把整段中的字符区间拆分回各行，去掉落在换行符上的部分。
-    let split = |ranges: &[Range<usize>], starts: &[usize], text: &Rope, lines: &Range<usize>| {
-        let mut per_line = vec![Vec::new(); starts.len()];
-        for (i, line) in lines.clone().enumerate() {
-            let start = starts[i];
-            let width = content_len(text.line(line));
-            for r in ranges {
-                let from = r.start.max(start);
-                let to = r.end.min(start + width);
-                if from < to {
-                    per_line[i].push(from - start..to - start);
-                }
-            }
-        }
-        per_line
-    };
-    Some(InlineMarks {
-        old: split(&left, &a_starts, old, &hunk.old),
-        new: split(&right, &b_starts, new, &hunk.new),
-    })
-}
-
-/// 返回一行去掉换行符后的字符数。
-fn content_len(line: ropey::RopeSlice<'_>) -> usize {
-    let mut len = line.len_chars();
-    if len > 0 && line.char(len - 1) == '\n' {
-        len -= 1;
-    }
-    if len > 0 && line.char(len - 1) == '\r' {
-        len -= 1;
-    }
-    len
 }
 
 mod code_folds;

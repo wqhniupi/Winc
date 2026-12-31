@@ -96,6 +96,10 @@ pub(crate) struct InAppAlert {
     pub hover: Option<AlertPart>,
     /// 键盘焦点所在的部分：Tab、方向键移动，↩ 和空格触发。
     pub focus: AlertPart,
+    /// 当前是否由键盘导航触发焦点；仅在键盘导航时绘制焦点环，避免鼠标打开时出现突兀外框。
+    pub keyboard: bool,
+    /// 正文区域的纵向滚动偏移（逻辑像素）。
+    pub scroll: f32,
     /// 鼠标在其上按下、松开时才触发的按钮。
     pub(in crate::app) armed: Option<usize>,
     /// 绘制时记下的几何。
@@ -128,6 +132,10 @@ pub(crate) struct AlertParts {
     pub buttons: Vec<Rect>,
     /// 勾选框连同文字；没有勾选框时为 `None`。
     pub checkbox: Option<Rect>,
+    /// 可滚动正文视口。
+    pub body: Rect,
+    /// 正文最大纵向滚动偏移（逻辑像素）；内容未溢出时为 0。
+    pub max_scroll: f32,
 }
 
 impl InAppAlert {
@@ -195,6 +203,43 @@ impl InAppAlert {
 }
 
 impl App {
+    /// 展示表单错误。提示框不滚动，长输出只预览开头，复制保留收到的原文和换行。
+    pub(in crate::app) fn show_error_details<'a>(
+        &mut self,
+        title: &str,
+        error: &str,
+        lines: impl Iterator<Item = &'a str>,
+    ) {
+        // 按最小窗口也能容纳的行数预留按钮位置，长路径折行后仍能关闭提示框。
+        let font = cpui_render::Font::ui(self.fonts.ui_small);
+        let width = (self.layout.window.w - 2.0 * winc_theme::SETTINGS_MARGIN)
+            .min(winc_theme::DIALOG_W)
+            - 2.0 * winc_theme::SETTINGS_PAD;
+        let mut rows: Vec<_> = lines
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .flat_map(|line| {
+                winc_layout::wrap_text(line, width, |s| self.frame.fonts.measure(font, s))
+            })
+            .take(9)
+            .collect();
+        if let Some(last) = rows.get_mut(8) {
+            *last = "…";
+        }
+        let detail = rows.join("\n");
+        let buttons = vec![
+            AlertButton::cancel(t!("common-close")),
+            AlertButton {
+                key: Some(AlertKey::Command('c')),
+                ..AlertButton::new(t!("common-dialog-copy-error"))
+            },
+        ];
+        let error = error.to_owned();
+        self.show_alert(title, &detail, buttons, None, move |i, _| {
+            (i == 1).then(|| UserEvent::CopyError(error.clone()))
+        });
+    }
+
     /// 弹出提示框，返回是否弹出；已经有一个提示框或面板时不弹出，并提示用户先关掉它。
     ///
     /// `message` 是粗体的主句，`detail` 是下方的说明（空串不显示）。`buttons` 的第一个是默认
@@ -306,6 +351,8 @@ impl App {
                 true => AlertPart::Checkbox,
                 false => AlertPart::Button(0),
             },
+            keyboard: false,
+            scroll: 0.0,
             armed: None,
             parts: AlertParts::default(),
             done: Box::new(done),
@@ -317,9 +364,21 @@ impl App {
         true
     }
 
-    /// 弹出确认危险操作的提示框。
+    /// 弹出确认一般操作的提示框：`action` 是默认按钮，按回车即确认，另一个是「取消」（Esc）。
+    /// 参数 `done` 和返回值同 [`App::show_confirm`]。
+    pub(in crate::app) fn show_question(
+        &mut self,
+        message: &str,
+        detail: &str,
+        action: &str,
+        done: impl Fn(bool) -> Option<UserEvent> + 'static,
+    ) -> bool {
+        self.ask_confirmation(message, detail, AlertButton::new(action), done)
+    }
+
+    /// 弹出确认危险操作的提示框。macOS 上危险操作的按钮不响应回车。
     ///
-    /// `action` 是红字的确认按钮（默认按钮），另一个是「取消」（Esc）；选择后以「是否确认」
+    /// `action` 是危险操作的确认按钮，另一个是「取消」（Esc）；选择后以「是否确认」
     /// 调用 `done`。返回值同 [`App::show_alert`]。
     pub(in crate::app) fn show_confirm(
         &mut self,
@@ -328,10 +387,17 @@ impl App {
         action: &str,
         done: impl Fn(bool) -> Option<UserEvent> + 'static,
     ) -> bool {
-        let buttons = vec![
-            AlertButton::destructive(action),
-            AlertButton::cancel(t!("common-cancel")),
-        ];
+        self.ask_confirmation(message, detail, AlertButton::destructive(action), done)
+    }
+
+    fn ask_confirmation(
+        &mut self,
+        message: &str,
+        detail: &str,
+        action: AlertButton,
+        done: impl Fn(bool) -> Option<UserEvent> + 'static,
+    ) -> bool {
+        let buttons = vec![action, AlertButton::cancel(t!("common-cancel"))];
         self.show_alert(message, detail, buttons, None, move |i, _| done(i == 0))
     }
 
@@ -353,7 +419,23 @@ impl App {
         if let Some(event) = event {
             self.handle_event(event);
         }
+        self.resume_page_close();
         self.update_ime_area();
+    }
+
+    /// 鼠标滚轮滚动窗口内提示框的正文区域。
+    pub(in crate::app) fn alert_wheel(&mut self, dy: f32) {
+        let Some(alert) = &mut self.overlays.alert else {
+            return;
+        };
+        if alert.parts.max_scroll <= 0.0 {
+            return;
+        }
+        let next = (alert.scroll - dy).clamp(0.0, alert.parts.max_scroll);
+        if (next - alert.scroll).abs() > f32::EPSILON {
+            alert.scroll = next;
+            self.request_redraw();
+        }
     }
 
     /// 鼠标移到 `(x, y)`：窗口内的提示框打开时返回 `true`，并只更新提示框的悬停状态。
@@ -379,6 +461,7 @@ impl App {
             return false;
         };
         alert.armed = None;
+        alert.keyboard = false;
         match alert.part_at(x, y) {
             Some(AlertPart::Button(i)) if alert.button_enabled(i) => {
                 alert.armed = Some(i);
@@ -429,11 +512,38 @@ impl App {
             _ => None,
         };
         if let Some(step) = step {
+            alert.keyboard = true;
             alert.move_focus(step);
             self.request_redraw();
+        } else if alert.parts.max_scroll > 0.0
+            && let Some(next) = match key {
+                Key::Named(NamedKey::ArrowUp) => Some(alert.scroll - 36.0),
+                Key::Named(NamedKey::ArrowDown) => Some(alert.scroll + 36.0),
+                Key::Named(NamedKey::PageUp) => {
+                    Some(alert.scroll - (alert.parts.body.h - 20.0).max(36.0))
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    Some(alert.scroll + (alert.parts.body.h - 20.0).max(36.0))
+                }
+                Key::Named(NamedKey::Home) => Some(0.0),
+                Key::Named(NamedKey::End) => Some(alert.parts.max_scroll),
+                _ => None,
+            }
+        {
+            let next = next.clamp(0.0, alert.parts.max_scroll);
+            if (next - alert.scroll).abs() > f32::EPSILON {
+                alert.scroll = next;
+                self.request_redraw();
+            }
+        } else if self.input.repeating_key
+            || !mods.is_empty() && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Space))
+        {
+            // 长按和组合键不能顺带确认，焦点移动和正文滚动仍可连按。
+            return true;
         } else if let Some(i) = alert.button_for(key, command, mnemonic) {
             self.press_alert(i);
         } else if *key == Key::Named(NamedKey::Space) && alert.focus == AlertPart::Checkbox {
+            alert.keyboard = true;
             alert.checked = !alert.checked;
             self.request_redraw();
         }

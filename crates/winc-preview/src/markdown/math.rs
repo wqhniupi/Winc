@@ -173,13 +173,21 @@ impl Node {
 /// 空白只决定命令在哪里结束，不显示（`\text` 里的除外）。不在环境里写的 `\\`、`&` 也分行、
 /// 分列（按行排成一张表），这时整个公式是一个 [`Grid`]。
 pub fn parse(tex: &str) -> Node {
-    let mut parser = Parser {
-        chars: tex.chars().collect(),
-        at: 0,
-        right: String::new(),
-        depth: 0,
-    };
-    let rows = parser.rows();
+    formula(Parser::new(tex).rows(None))
+}
+
+/// 解析图中含首尾 `$$` 的公式标签。正文允许局部显示错误，图中解析失败时保留整段原文。
+pub fn parse_label(text: &str) -> Option<Node> {
+    let tex = text.strip_prefix("$$")?.strip_suffix("$$")?;
+    if tex.trim().is_empty() {
+        return None;
+    }
+    let mut parser = Parser::new(tex);
+    let rows = parser.rows(None);
+    (!parser.invalid).then(|| formula(rows))
+}
+
+fn formula(rows: Vec<Vec<Node>>) -> Node {
     match <[Vec<Node>; 1]>::try_from(rows) {
         Ok([row]) if row.len() == 1 => match row.into_iter().next() {
             // 只有一个节点（比如整个公式是一个环境）：不用再包一层。
@@ -230,6 +238,8 @@ enum End {
     Column,
     /// `\\`：下一行。
     Line,
+    /// 读到 `\end`，由调用方核对环境名。
+    Environment,
 }
 
 struct Parser {
@@ -239,9 +249,26 @@ struct Parser {
     right: String,
     /// 当前的嵌套层数（层，见 [`MAX_DEPTH`]）。
     depth: usize,
+    /// 解析时是否遇到错误节点或缺失的参数、结束标记。
+    invalid: bool,
 }
 
 impl Parser {
+    fn new(tex: &str) -> Self {
+        Self {
+            chars: tex.chars().collect(),
+            at: 0,
+            right: String::new(),
+            depth: 0,
+            invalid: false,
+        }
+    }
+
+    fn error(&mut self, text: String) -> Node {
+        self.invalid = true;
+        Node::Error(text)
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.at).copied()
     }
@@ -255,7 +282,7 @@ impl Parser {
     /// 一格一格、逐行读到 `\end` 或者结尾。
     ///
     /// 末尾 `\\` 留下的空行不保留。
-    fn rows(&mut self) -> Vec<Vec<Node>> {
+    fn rows(&mut self, environment: Option<&str>) -> Vec<Vec<Node>> {
         let mut rows: Vec<Vec<Node>> = vec![Vec::new()];
         loop {
             let (cell, end) = self.row(Stop::Cell);
@@ -265,7 +292,15 @@ impl Parser {
             match end {
                 End::Column => {}
                 End::Line => rows.push(Vec::new()),
-                End::Done => break,
+                End::Environment => {
+                    let name = self.group_text();
+                    self.invalid |= environment != Some(name.as_str());
+                    break;
+                }
+                End::Done => {
+                    self.invalid |= environment.is_some();
+                    break;
+                }
             }
         }
         if rows.len() > 1
@@ -313,11 +348,16 @@ impl Parser {
         loop {
             self.skip_space();
             let Some(c) = self.peek() else {
+                self.invalid |= stop != Stop::Cell;
                 return (Node::Row(nodes), End::Done);
             };
             self.at += 1;
             match c {
                 '}' if stop == Stop::Brace => break,
+                '}' => {
+                    self.invalid = true;
+                    nodes.push(symbol(c));
+                }
                 ']' if stop == Stop::Bracket => break,
                 '&' if stop == Stop::Cell => return (Node::Row(nodes), End::Column),
                 '{' => {
@@ -337,10 +377,21 @@ impl Parser {
                         primes.push('′');
                     }
                     let base = nodes.pop().unwrap_or_else(Node::empty);
-                    nodes.push(Node::Row(vec![
-                        base,
-                        Node::Sym(primes, Class::Ord, Font::Roman),
-                    ]));
+                    let sym = Node::Sym(primes, Class::Ord, Font::Roman);
+                    let merged = match base {
+                        // 已经有撇号又有上下标的不再套一层，撇号单独放在其后：交替写很多个时
+                        // 嵌套层数不随个数增长。
+                        Node::Scripts(inner, up, down) if matches!(*inner, Node::Row(_)) => {
+                            nodes.push(Node::Scripts(inner, up, down));
+                            sym
+                        }
+                        Node::Row(mut items) => {
+                            items.push(sym);
+                            Node::Row(items)
+                        }
+                        other => Node::Row(vec![other, sym]),
+                    };
+                    nodes.push(merged);
                 }
                 '\\' => {
                     let name = self.command();
@@ -352,10 +403,7 @@ impl Parser {
                             }
                             return (Node::Row(nodes), End::Line);
                         }
-                        "end" if stop == Stop::Cell => {
-                            self.group_text();
-                            return (Node::Row(nodes), End::Done);
-                        }
+                        "end" if stop == Stop::Cell => return (Node::Row(nodes), End::Environment),
                         "right" if stop == Stop::Right => {
                             self.right = self.delimiter();
                             return (Node::Row(nodes), End::Done);
@@ -399,7 +447,7 @@ impl Parser {
     fn rest(&mut self) -> Node {
         let text = self.chars[self.at..].iter().collect();
         self.at = self.chars.len();
-        Node::Error(text)
+        self.error(text)
     }
 
     /// 跳到 `close` 之后。
@@ -407,30 +455,36 @@ impl Parser {
         while let Some(c) = self.peek() {
             self.at += 1;
             if c == close {
-                break;
+                return;
             }
         }
+        self.invalid = true;
+    }
+
+    /// 查看必填参数的开头，缺失时仍允许正文继续排版。
+    fn argument_start(&mut self) -> Option<char> {
+        self.skip_space();
+        let first = self.peek();
+        self.invalid |= first.is_none();
+        first
     }
 
     /// `{…}` 里的原文（不解析）；不是 `{` 开头时取一个字。
     fn group_text(&mut self) -> String {
-        self.skip_space();
-        if self.peek() != Some('{') {
-            return self
-                .peek()
-                .map(|c| {
-                    self.at += 1;
-                    c.to_string()
-                })
-                .unwrap_or_default();
-        }
+        let Some(c) = self.argument_start() else {
+            return String::new();
+        };
         self.at += 1;
+        if c != '{' {
+            return c.to_string();
+        }
         let start = self.at;
         let mut depth = 1;
         while let Some(c) = self.peek() {
             self.at += 1;
             match c {
-                '\\' => self.at += 1,
+                // 末尾的反斜杠之后没有字，位置不超过原文的长度。
+                '\\' => self.at = (self.at + 1).min(self.chars.len()),
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
@@ -441,13 +495,13 @@ impl Parser {
                 _ => {}
             }
         }
+        self.invalid = true;
         self.chars[start..].iter().collect()
     }
 
     /// 一个参数：`{…}` 一组，或者一个符号、一个命令。
     fn argument(&mut self) -> Node {
-        self.skip_space();
-        let Some(c) = self.peek() else {
+        let Some(c) = self.argument_start() else {
             return Node::empty();
         };
         // 命令的参数也是命令（`\hat\hat x`）时不经过 `row`，因此在这里计入一层。
@@ -479,8 +533,7 @@ impl Parser {
 
     /// `\left`、`\big` 后面的括号。
     fn delimiter(&mut self) -> String {
-        self.skip_space();
-        let Some(c) = self.peek() else {
+        let Some(c) = self.argument_start() else {
             return String::new();
         };
         self.at += 1;
@@ -545,7 +598,7 @@ impl Parser {
                 let (body, _) = self.row(Stop::Right);
                 Node::Fenced(left, boxed(body), std::mem::take(&mut self.right))
             }
-            "right" => Node::Error("\\right".into()),
+            "right" => self.error("\\right".into()),
             "middle" => Node::Big(self.delimiter(), 2, Class::Rel),
             "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr"
             | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
@@ -564,13 +617,15 @@ impl Parser {
                 Node::Big(self.delimiter(), level, class)
             }
             "text" | "textrm" | "textnormal" | "mbox" | "textup" | "hbox" => {
-                Node::Sym(self.group_text().replace('~', " "), Class::Ord, Font::Text)
+                Node::Sym(unescape_text(&self.group_text()), Class::Ord, Font::Text)
             }
-            "textbf" => Node::Sym(self.group_text(), Class::Ord, Font::Bold),
-            "textit" | "emph" => Node::Sym(self.group_text(), Class::Ord, Font::Italic),
-            "texttt" => Node::Sym(self.group_text(), Class::Ord, Font::Mono),
+            "textbf" => Node::Sym(unescape_text(&self.group_text()), Class::Ord, Font::Bold),
+            "textit" | "emph" => {
+                Node::Sym(unescape_text(&self.group_text()), Class::Ord, Font::Italic)
+            }
+            "texttt" => Node::Sym(unescape_text(&self.group_text()), Class::Ord, Font::Mono),
             "operatorname" | "operatorname*" => {
-                let text = self.group_text();
+                let text = unescape_text(&self.group_text());
                 // 不带星号的上下标写在右边，带星号的和 `\lim` 一样。
                 Node::Op(text, false, (!name.ends_with('*')).then_some(false))
             }
@@ -683,6 +738,7 @@ impl Parser {
             }
             "begin" => self.environment(),
             "end" => {
+                self.invalid = true;
                 self.group_text();
                 Node::empty()
             }
@@ -704,15 +760,22 @@ impl Parser {
                         Node::Op(text.to_owned(), false, (!limits).then_some(false))
                     }
                 },
-                None => Node::Error(format!("\\{name}")),
+                None => self.error(format!("\\{name}")),
             },
         }
     }
 
     /// `\begin{…}` 之后：环境的名字、内容，直到 `\end{…}` 为止。
     fn environment(&mut self) -> Node {
-        let name = self.group_text();
-        let name = name.trim_end_matches('*');
+        let environment = self.group_text();
+        let name = environment.trim_end_matches('*');
+        // `array`、`aligned` 等允许可选纵向对齐参数 `[t]`/`[b]`/`[c]`。
+        if matches!(
+            name,
+            "array" | "aligned" | "gathered" | "alignedat" | "subarray"
+        ) {
+            self.optional();
+        }
         // `array` 写了列格式 `{lcr}`；`alignat` 写了列数。
         let mut align: Vec<char> = Vec::new();
         if name == "array" || name == "alignat" || name == "subarray" {
@@ -722,7 +785,7 @@ impl Parser {
                 .filter(|c| matches!(c, 'l' | 'c' | 'r'))
                 .collect();
         }
-        let rows = self.rows();
+        let rows = self.rows(Some(&environment));
         let (left, right) = match name {
             "pmatrix" => ("(", ")"),
             "bmatrix" => ("[", "]"),
@@ -783,10 +846,17 @@ fn attach(nodes: &mut Vec<Node>, sup: bool, arg: Node) {
 }
 
 fn merge(old: Option<Box<Node>>, new: Node) -> Box<Node> {
-    Box::new(match old {
-        Some(old) => Node::Row(vec![*old, new]),
-        None => new,
-    })
+    match old {
+        Some(mut old) => {
+            if let Node::Row(items) = &mut *old {
+                items.push(new);
+                old
+            } else {
+                Box::new(Node::Row(vec![*old, new]))
+            }
+        }
+        None => Box::new(new),
+    }
 }
 
 /// 把一个字转成符号节点。
@@ -820,6 +890,29 @@ fn restyle(node: Node, font: Font) -> Node {
     }
 }
 
+/// 解码 `\text{...}` 等文本命令中的 LaTeX 常见转义字符、间距命令与不换行空格 `~`。
+fn unescape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '~' => out.push(' '),
+            '\\' => match chars.next() {
+                Some(esc @ ('%' | '&' | '$' | '#' | '_' | '{' | '}' | ' ')) => out.push(esc),
+                Some(',' | ':' | ';') => out.push(' '),
+                Some('!') => {}
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// `\mathbb` 这类：字母换成 Unicode 数学字母区里对应的字（ℝ、𝒜、𝔤）。
 fn alphabet(node: Node, table: fn(char) -> Option<char>) -> Node {
     match node {
@@ -829,6 +922,7 @@ fn alphabet(node: Node, table: fn(char) -> Option<char>) -> Node {
             Node::Sym(mapped, class, font)
         }
         Node::Row(nodes) => Node::Row(nodes.into_iter().map(|n| alphabet(n, table)).collect()),
+        Node::Scripts(base, up, down) => Node::Scripts(Box::new(alphabet(*base, table)), up, down),
         other => other,
     }
 }

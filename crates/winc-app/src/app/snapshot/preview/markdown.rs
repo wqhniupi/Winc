@@ -60,10 +60,10 @@ fn select_all_in_code_block_selects_code_first_then_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn split_markdown() -> (App, tempfile::TempDir) {
+fn split_markdown(text: &str) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("split.md");
-    std::fs::write(&path, "# Heading\n".repeat(80)).unwrap();
+    std::fs::write(&path, text).unwrap();
     let mut app = app_with(&path, false);
     app.set_preview_mode(PreviewMode::Split);
     app.wait_for_markdown();
@@ -72,8 +72,33 @@ fn split_markdown() -> (App, tempfile::TempDir) {
 }
 
 #[test]
+fn preview_reference_uses_selected_code_lines_and_the_clicked_line() {
+    use crate::app::input::context_menu::MenuCommand;
+
+    let text = "# 示例\n\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```\n";
+    let (mut app, _dir) = split_markdown(text);
+    let md = &app.preview.markdown;
+    let layout = md.layout.as_ref().unwrap();
+    let shown = layout.text(0, layout.chars());
+    let offset = |s: &str| shown[..shown.find(s).unwrap()].chars().count();
+    let (x, y, h) = layout.caret_point(text.find("let c").unwrap()).unwrap();
+    let point = (layout.left + x + 1.0, md.area.y + y + h / 2.0 - md.scroll());
+
+    // 反向选择前两行代码，选区终点是第三行行首，源码光标仍在文首。
+    app.select_in_markdown(offset("let c"), offset("let a"));
+    app.preview.markdown.focused = true;
+    app.run_action(winc_keymap::Action::CopyReference);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("split.md:4-5"));
+
+    // 第三行首字的左半边紧邻选区末尾，点中的是选区外的字符。
+    right_click(&mut app, point);
+    app.run_menu_command(MenuCommand::CopyReference);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("split.md:6"));
+}
+
+#[test]
 fn split_markdown_clips_the_heading_above_the_body() {
-    let (mut app, _dir) = split_markdown();
+    let (mut app, _dir) = split_markdown(&"# Heading\n".repeat(80));
     let area = app.preview.markdown.area;
     let laid = app.preview.markdown.layout.as_ref().unwrap();
     let (left, pad) = (laid.left, laid.pad);
@@ -100,7 +125,7 @@ fn split_markdown_clips_the_heading_above_the_body() {
 fn split_markdown_wheel_up_from_bottom() {
     use winit::event::TouchPhase;
 
-    let (mut app, _dir) = split_markdown();
+    let (mut app, _dir) = split_markdown(&"# Heading\n".repeat(80));
     let source = app.layout.text;
     app.on_mouse_move(source.x + 40.0, source.y + 80.0);
     app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, -100.0), TouchPhase::Moved);
@@ -249,6 +274,36 @@ fn source_list_tab_rechecks_fences_after_an_earlier_edit() {
 }
 
 #[test]
+fn copying_a_fold_to_eof_keeps_it_closed_through_list_renumbering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fold.md");
+    let original = format!("1. before\n# H\n{}1. end", "body\n".repeat(60));
+    std::fs::write(&path, &original).unwrap();
+    let mut app = app_with(&path, false);
+    app.focus = Focus::Editor;
+    let doc = app.editor.active_mut().unwrap();
+    let last = doc.text().line_count() - 1;
+    doc.fold_lines(1, last);
+    // 拖到文末空白处，选区终点在折叠块的隐藏末行。
+    doc.selection = Selection::new(0, doc.text().end_pos());
+
+    app.run(Command::CopyLines { down: true });
+    let copied = doc_text(&app);
+    assert!(copied.contains("1. end\n2. before"));
+    let folds = [(1, last), (last + 2, last * 2 + 1)];
+    assert_eq!(app.editor.active().unwrap().folded(), folds);
+    app.run(Command::Undo);
+    assert_eq!(doc_text(&app), original);
+    assert_eq!(app.editor.active().unwrap().folded(), [(1, last)]);
+    app.run(Command::Redo);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc_text(&app), copied);
+    assert_eq!(doc.folded(), folds);
+    assert_eq!(doc.selection.head, doc.text().end_pos());
+    assert_eq!(doc.scroll_line, 0.0);
+}
+
+#[test]
 fn shifting_a_list_preserves_blank_lines_and_selection_history() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("list.md");
@@ -270,4 +325,73 @@ fn shifting_a_list_preserves_blank_lines_and_selection_history() {
         app.editor.active().unwrap().selection,
         Selection::new(14, 12)
     );
+}
+
+#[test]
+fn pinned_toc_prevents_wide_table_left_bleed() {
+    let md = "---\nname: agent\ndescription: A long YAML front matter value that renders as a wide metadata table at the top of the document.\n---\n\n# Heading 1\n\n## Heading 2\n\n| A | B | C | D | E | F |\n| --- | --- | --- | --- | --- | --- |\n| 1111111111 | 2222222222 | 3333333333 | 4444444444 | 5555555555 | 6666666666 |\n";
+    let (mut app, dir) = live_doc("md-pinned-toc-bleed", md);
+    app.panels.sidebar.visible = false;
+    app.config.markdown_line_numbers = Some(false);
+
+    // 关闭大纲指示条且无行号、块手柄时，宽表格与 YAML 头信息表格可向两侧留白延伸。
+    app.config.markdown_outline = Some(false);
+    app.state.markdown_toc_pinned = false;
+    paint(&mut app);
+    let bleed = app.preview.markdown.layout.as_ref().unwrap().key.bleed;
+    assert!(bleed.0 > 0.0 && bleed.1 > 0.0);
+
+    // 显示大纲指示条（无论是否钉住目录）时，指示条紧贴正文左侧，表格不再向左延伸以免重叠，右侧仍可延伸。
+    app.config.markdown_outline = None;
+    paint(&mut app);
+    let bleed = app.preview.markdown.layout.as_ref().unwrap().key.bleed;
+    assert_eq!(bleed.0, 0.0);
+    assert!(bleed.1 > 0.0);
+
+    app.state.markdown_toc_pinned = true;
+    paint(&mut app);
+    let bleed = app.preview.markdown.layout.as_ref().unwrap().key.bleed;
+    assert_eq!(bleed.0, 0.0);
+    assert!(bleed.1 > 0.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 宽于预览区域的图：全屏按钮在露出的部分内。全屏查看时按住主修饰键滚动缩放图，不改变字号。
+#[test]
+fn a_wide_diagram_opens_and_zooms_in_the_full_view() {
+    use crate::app::preview::markdown::laid::EXPAND;
+    use winit::event::TouchPhase;
+
+    let row: String = (0..24)
+        .map(|i| format!("  A{i}[Node number {i}] --> A{}\n", i + 1))
+        .collect();
+    let md = format!("# T\n\n```mermaid\nflowchart LR\n{row}```\n");
+    let (mut app, dir) = live_doc("md-wide-diagram", &md);
+    let area = app.preview.markdown.area;
+    let diagram = app.hits.markdown_codes[0];
+    assert!(diagram.right() > area.right());
+    app.pointer.mouse = (area.x + area.w / 2.0, diagram.y + 10.0);
+    paint(&mut app);
+    let button = (app.hits.markdown_links.iter())
+        .find(|(_, url, ..)| url.as_str() == EXPAND)
+        .unwrap()
+        .0;
+    assert!(button.x >= area.x && button.right() <= area.right());
+
+    click(&mut app, (button.x + 14.0, button.y + 14.0));
+    paint(&mut app);
+    let zoom = |app: &App| app.preview.markdown.diagram.as_ref().unwrap().zoom;
+    let (before, size) = (zoom(&app), app.config.markdown_size);
+    app.pointer.mouse = (area.x + area.w / 2.0, area.y + area.h / 2.0);
+    app.pointer.modifiers = if cfg!(target_os = "macos") {
+        ModifiersState::SUPER
+    } else {
+        ModifiersState::CONTROL
+    };
+    app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0), TouchPhase::Moved);
+    assert_ne!(zoom(&app), before);
+    assert_eq!(app.config.markdown_size, size);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

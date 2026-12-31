@@ -28,10 +28,21 @@
 
 <!-- For visible changes, add before and after screenshots. Delete this section otherwise. -->
 
+## AI assistance
+
+<!-- If AI assistance was used, fill in both fields below with the specific model (including
+     version/tier and thinking/reasoning effort, e.g. `Gemini 4 Carbon (High)`, `Claude Opus
+     5.6 Max`, `GPT Astra 6.3 Ultra`) and the harness/tool (e.g. `Antigravity`, `Claude Code`,
+     `Cursor`, `Codex`). Do not list AI tools as commit co-authors (`Co-Authored-By`). Delete
+     this section if no AI assistance was used. -->
+
+- AI Model: <!-- e.g. Gemini 4 Carbon (High) / Claude Opus 5.6 Max / GPT Astra 6.3 Ultra -->
+- AI Harness: <!-- e.g. Antigravity / Claude Code / Cursor / Codex -->
+
 ## Checklist
 
 - [ ] The change is focused and does not include unrelated refactoring or formatting.
 - [ ] Tests cover high-value behavior without adding low-value tests (see [CONTRIBUTING.md](CONTRIBUTING.md)).
-- [ ] New interface text is added in English (`en-US`), Simplified Chinese (`zh-CN`), and Traditional Chinese (`zh-Hant`).
+- [ ] New interface text is added in English (`en-US`) and Simplified Chinese (`zh-CN`).
 - [ ] Startup time, memory use, and large files are not made slower (run `cargo xtask bench` when in doubt).
 - [ ] I have read and agree to the [Contributor License Agreement](https://github.com/DEEIX-AI/Winc/blob/HEAD/.github/CLA.md).

@@ -41,7 +41,7 @@ pub(crate) struct WholeLines {
     cols: Mutex<Vec<(ColsKey, LongCols)>>,
     /// 最近读取的文字段（见 [`Document::long_line_span`]），最近使用的排在最后。
     spans: Mutex<Vec<(SpanKey, Arc<LineSpan>)>>,
-    /// 列索引每次延伸或丢弃后加一，见 [`Document::long_lines_epoch`]。
+    /// 展开状态改变、列索引延伸或丢弃后加一，见 [`Document::long_lines_epoch`]。
     epoch: AtomicU64,
 }
 
@@ -92,6 +92,17 @@ impl WholeLines {
         self.spans_mut().clear();
         *self.epoch.get_mut() += 1;
     }
+
+    /// 复制后台断行所需的只读快照（仅保留展开行集合，不含列索引和文字段缓存）。
+    pub(crate) fn snapshot_for_wrap(&self) -> Self {
+        Self {
+            all: self.all,
+            lines: self.lines.clone(),
+            cols: Mutex::default(),
+            spans: Mutex::default(),
+            epoch: AtomicU64::new(0),
+        }
+    }
 }
 
 /// 断行时各行参与断行的字符数上限。
@@ -107,9 +118,14 @@ pub(crate) struct Limits<'a> {
 
 impl Limits<'_> {
     /// 第 `line` 行的虚拟宽度。
-    pub fn gaps(&self, line: usize) -> winc_core::text::Gaps<'_> {
-        self.inlays
-            .map_or(winc_core::text::Gaps::NONE, |inlays| inlays.gaps(line))
+    pub fn gaps(
+        &self,
+        line: usize,
+        advance: winc_core::text::Advance,
+    ) -> winc_core::text::Gaps<'_> {
+        self.inlays.map_or(winc_core::text::Gaps::NONE, |inlays| {
+            inlays.gaps(line, advance)
+        })
     }
 
     /// 第 `line` 行的上限（字符）。
@@ -269,8 +285,12 @@ impl Document {
             return;
         }
         self.whole.lines.toggle(line);
+        *self.whole.epoch.get_mut() += 1;
         let inlays = Some(&self.inlays);
         self.folds.rewrap(&self.text, line, &self.whole, inlays);
+        self.parked
+            .edit_wraps(&self.text, (line, line, line), (&self.whole, inlays));
+        self.invalidate_pending_wrap();
     }
 
     /// 设置是否所有的行都显示整行，返回是否有变化。换行时整体重新断行。
@@ -279,21 +299,18 @@ impl Document {
             return false;
         }
         self.whole.all = all;
+        *self.whole.epoch.get_mut() += 1;
         // 大文件换行时原本就按整行断开。
-        if let (Some((width, tab_width)), false) = (self.wrap_width(), self.is_large()) {
-            let limits = Limits {
-                base: self.wrap_limit(),
-                whole: Some(&self.whole),
-                inlays: Some(&self.inlays),
-            };
-            let rule = self.cell_rule(tab_width);
-            self.folds
-                .set_wrap(&self.text, Some((width, rule)), limits, self.revision);
+        if self.is_large() {
+            return true;
         }
+        self.wrap_epoch += 1;
+        self.parked.clear_wrap_wanted();
+        self.refresh_wrap();
         true
     }
 
-    /// 列索引每次延伸或丢弃后变化的计数。
+    /// 超长行的展开状态改变、列索引延伸或丢弃时更新的计数。
     ///
     /// 超长行的宽度在扫描到行尾之前是估计值（见 [`Document::whole_line_cells`]），依赖宽度的
     /// 缓存以该计数为键。

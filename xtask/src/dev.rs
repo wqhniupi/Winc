@@ -38,11 +38,14 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-editor",
             "winc-emoji",
             "winc-i18n",
+            "winc-keymap",
+            "winc-layout",
             "winc-lsp",
             "winc-preview",
             "winc-pty",
             "winc-search",
             "winc-syntax",
+            "winc-theme",
             "winc-typeset",
             "winc-version",
             "winc-vim",
@@ -60,8 +63,11 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-preview",
             "winc-search",
             "winc-syntax",
+            // 本机的目录与服务进程用同一个函数递归监视。
+            "winc-watch",
         ],
     ),
+    ("winc-lsp", &["winc-watch"]),
     // `winc-typeset` 用 `winc-core` 判断哪些文字需要整形，与编辑区相同。
     (
         "winc-typeset",
@@ -74,6 +80,30 @@ const LAYERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("winc-config", &["winc-backend", "winc-i18n", "winc-syntax"]),
+    ("winc-keymap", &["winc-config", "winc-i18n", "winc-preview"]),
+    (
+        "winc-layout",
+        &[
+            "winc-config",
+            "winc-core",
+            "winc-i18n",
+            "winc-keymap",
+            "winc-lsp",
+            "winc-syntax",
+            "winc-theme",
+            "winc-version",
+        ],
+    ),
+    (
+        "winc-theme",
+        &[
+            "winc-backend",
+            "winc-config",
+            "winc-core",
+            "winc-i18n",
+            "winc-syntax",
+        ],
+    ),
     ("winc-preview", &["winc-backend", "winc-core", "winc-i18n"]),
     ("winc-syntax", &["winc-core"]),
     ("winc-vim", &["winc-core"]),
@@ -84,8 +114,11 @@ const LAYERS: &[(&str, &[&str])] = &[
         "winc-server",
         &["winc-backend", "winc-search", "winc-watch"],
     ),
-    // 消息中的路径与服务进程用同一种写法（`host_path`）；`winc-config` 仅测试依赖。
-    ("winc-watch", &["winc-backend", "winc-config"]),
+    // 路径与服务进程共用 `host_path`，监视名额不足时复用搜索的忽略规则。`winc-config` 仅测试依赖。
+    (
+        "winc-watch",
+        &["winc-backend", "winc-config", "winc-search"],
+    ),
     // `xtask` 编译语言定义时与 `winc-syntax` 共用规则数据的格式。
     (
         "xtask",

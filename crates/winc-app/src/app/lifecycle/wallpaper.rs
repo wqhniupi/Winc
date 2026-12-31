@@ -150,7 +150,7 @@ fn fit_of(fit: BackgroundFit) -> WallpaperFit {
 impl App {
     /// 当前是否正在显示窗口背景图。
     pub(crate) fn has_wallpaper(&self) -> bool {
-        self.wallpaper.shown.is_some()
+        self.appearance.wallpaper.shown.is_some()
     }
 
     /// 配置的背景图由什么生成；没有配置，或不透明度为 0（图片不可见）时为 `None`。
@@ -181,27 +181,31 @@ impl App {
     /// 为窗口 `window` 准备背景图层：现有的或其他窗口的图层合用时直接采用，否则在后台生成。
     ///
     /// 窗口创建之前即可调用（按预计的窗口大小），使图层在第一帧之前就绪。
-    pub(in crate::app) fn request_wallpaper(&mut self, window: Window) {
+    /// 仅在需要背景图时取得窗口尺寸和缩放，避免启动时额外查询主屏幕。
+    pub(in crate::app) fn request_wallpaper(&mut self, window: impl FnOnce() -> Window) {
         let Some(wanted) = self.wallpaper_source() else {
+            self.appearance.wallpaper.shown = None;
+            self.appearance.wallpaper.failed = None;
             return;
         };
+        let window = window();
         if window.0.0 < 1.0 || window.0.1 < 1.0 {
             return;
         }
         let fits = |layer: &Layer| {
             layer.source == wanted && usable(&wanted, layer.wallpaper.size(), layer.full, window)
         };
-        if self.wallpaper.shown.as_deref().is_some_and(fits) {
+        if self.appearance.wallpaper.shown.as_deref().is_some_and(fits) {
             return;
         }
         // 其他窗口已有合用的图层：共用，不再生成。
         let shared = self.link.shared.wallpaper.borrow().upgrade();
         if let Some(layer) = shared.filter(|layer| fits(layer)) {
-            self.wallpaper.shown = Some(layer);
+            self.appearance.wallpaper.shown = Some(layer);
             self.request_redraw();
             return;
         }
-        let state = &mut self.wallpaper;
+        let state = &mut self.appearance.wallpaper;
         let failed = state.failed.as_ref() == Some(&wanted.path);
         if state.loading.is_some() || failed {
             return;
@@ -225,15 +229,10 @@ impl App {
     /// 需要重新生成时在后台进行，完成前继续显示原来的图层。
     pub(in crate::app) fn sync_wallpaper(&mut self, renderer: &mut Renderer) {
         self.accept_wallpapers();
-        if self.wallpaper_source().is_none() {
-            self.wallpaper.shown = None;
-            self.wallpaper.failed = None;
-        } else {
-            let window = self.layout.window;
-            self.request_wallpaper(((window.w, window.h), renderer.scale()));
-        }
+        let window = self.layout.window;
+        self.request_wallpaper(|| ((window.w, window.h), renderer.scale()));
         // 渲染器的图层与状态不一致（刚生成好、从其他窗口采用，或已取消）时更换。
-        let state = &mut self.wallpaper;
+        let state = &mut self.appearance.wallpaper;
         let layer = state.shown.as_ref().map(|layer| &layer.wallpaper);
         let same = match (layer, renderer.wallpaper()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -247,10 +246,10 @@ impl App {
 
     /// 收下后台生成的图层。
     fn accept_wallpapers(&mut self) {
-        let state = &mut self.wallpaper;
+        let state = &mut self.appearance.wallpaper;
         state.arrived.extend(state.receiver.try_iter());
-        for (source, made) in std::mem::take(&mut self.wallpaper.arrived) {
-            self.wallpaper.loading = None;
+        for (source, made) in std::mem::take(&mut self.appearance.wallpaper.arrived) {
+            self.appearance.wallpaper.loading = None;
             // 生成期间换了图片或不透明度：结果丢弃，随后按新的配置重新生成。
             if self.wallpaper_source().as_ref() != Some(&source) {
                 continue;
@@ -263,10 +262,10 @@ impl App {
                         full,
                     });
                     *self.link.shared.wallpaper.borrow_mut() = Rc::downgrade(&layer);
-                    self.wallpaper.shown = Some(layer);
+                    self.appearance.wallpaper.shown = Some(layer);
                 }
                 Err(reason) => {
-                    self.wallpaper.failed = Some(source.path);
+                    self.appearance.wallpaper.failed = Some(source.path);
                     self.notify(
                         NoticeKind::Error,
                         winc_i18n::t!("settings-background-failed", reason = reason),
@@ -278,7 +277,7 @@ impl App {
 
     /// 后台有图层生成完成：重画一帧，由 [`Self::sync_wallpaper`] 收下。
     pub(in crate::app) fn poll_wallpaper(&mut self) {
-        if self.wallpaper.loading.is_some() {
+        if self.appearance.wallpaper.loading.is_some() {
             self.request_redraw();
         }
     }
@@ -286,8 +285,8 @@ impl App {
     /// 设置或取消背景图片，并写回配置。
     pub(in crate::app) fn set_background_image(&mut self, path: Option<PathBuf>) {
         self.config.ui_background_image = path.map(|p| p.to_string_lossy().into_owned());
-        self.wallpaper.failed = None;
-        self.save_config();
+        self.appearance.wallpaper.failed = None;
+        self.with_settings_fold(winc_layout::Setting::BackgroundImage, App::save_config);
         self.request_redraw();
     }
 

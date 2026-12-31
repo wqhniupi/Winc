@@ -5,7 +5,7 @@
 mod area;
 mod caret;
 pub(in crate::view) mod color_picker;
-mod glyphs;
+pub(super) mod glyphs;
 mod hex;
 pub(super) mod hint;
 mod minimap;
@@ -15,7 +15,10 @@ pub(super) mod places;
 mod ruler;
 mod sticky;
 
-pub(in crate::view) use area::{blame_ages, draw_blame_cell};
+pub(in crate::view) use area::{
+    blame_ages, collect_faded_columns, draw_blame_cell, draw_inline_blame_tail, draw_token_strike,
+    strike_rect,
+};
 
 use area::draw_text_area;
 pub(super) use caret::*;
@@ -34,7 +37,7 @@ use std::sync::Arc;
 
 use ropey::RopeSlice;
 use winc_core::text::{self, Columns, MAX_LINE_BYTES, MAX_LINE_CHARS};
-use winc_core::{Indent, Lines, Selection, movement};
+use winc_core::{Indent, Lines, Selection};
 use winc_editor::PictureState;
 use winc_editor::Unsupported;
 use winc_i18n::t;
@@ -42,9 +45,10 @@ use winc_preview::image::Source;
 use winc_syntax::TokenKind;
 
 use super::*;
+use crate::app::plugins::pages::PageState;
 use crate::app::{BraceKey, Focus, MARK_W, PlaceholderAction, fold_column, mark_x, ruler_rows};
-use crate::layout::{GIT_LANE, MARK_LANE, Ruler, editor_content_height};
 use crate::system;
+use winc_layout::{GIT_LANE, MARK_LANE, Ruler};
 
 /// 行号栏里问题圆点的直径（逻辑像素，6）：LaTeX 编译出错的行和带语言服务器诊断的行。
 ///
@@ -198,11 +202,47 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
                 let area = app.layout.editor;
                 super::preview::markdown::draw(app, frame, area);
             }
+            winc_editor::Reading::Page => {
+                let id = app.editor.documents[index].id;
+                // 插件功能关闭后页面的记录随之去掉，标签只说明插件不可用。
+                match app.plugin_page(id).map(|page| &page.state) {
+                    Some(PageState::Failed(message)) => {
+                        let message = super::plugin_page::failure_label(
+                            app,
+                            frame,
+                            id,
+                            message.clone(),
+                            app.layout.editor.w - 48.0,
+                        );
+                        let actions = [
+                            (PlaceholderAction::RestartPlugin, t!("editor-page-restart")),
+                            (PlaceholderAction::ShowPluginLog, t!("editor-page-show-log")),
+                        ];
+                        draw_placeholder(app, frame, message, &actions);
+                    }
+                    Some(_) => super::plugin_page::draw(app, frame, index),
+                    None => draw_placeholder(app, frame, t!("editor-page-gone"), &[]),
+                }
+            }
         }
         return None;
     }
-    // PDF：逐页显示；打开失败时说明原因。
-    if app.editor.documents[index].unsupported == Some(Unsupported::Pdf) {
+    if let Some(tab) = app.preview_page()
+        && app.display_mode() == Some(winc_editor::PreviewMode::Preview)
+    {
+        let area = app.layout.editor;
+        frame.surface(area, app.palette.editor_bg);
+        frame.within(area, |frame| {
+            super::plugin_page::draw_panel(app, frame, tab, area)
+        });
+        return None;
+    }
+    // PDF 与 PPTX：逐页显示；打开失败时说明原因。
+    if app.editor.documents[index]
+        .unsupported
+        .as_ref()
+        .is_some_and(Unsupported::reads_as_pages)
+    {
         match app.preview.pdf.pages.clone() {
             Some(Err(reason)) => {
                 use PlaceholderAction::*;
@@ -222,7 +262,6 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
     }
     let doc = &app.editor.documents[index];
     if let Some(view) = doc.table.as_deref().filter(|_| !doc.shows_text()) {
-        let workbook = doc.unsupported.is_some();
         match &view.state {
             winc_editor::TableState::Ready(_) => {
                 let area = app.layout.editor;
@@ -233,13 +272,17 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
             winc_editor::TableState::Failed(reason) => {
                 use PlaceholderAction::*;
                 let message = t!("editor-preview-failed", reason = reason.clone());
-                let actions: &[(PlaceholderAction, &str)] = if workbook {
-                    &[
+                let actions: &[(PlaceholderAction, &str)] = match doc.unsupported {
+                    Some(Unsupported::Sqlite) => &[
+                        (Retry, t!("editor-retry")),
+                        (ShowHex, t!("editor-show-hex")),
+                        (OpenWithDefaultApp, t!("common-open-with-default-app")),
+                    ],
+                    Some(_) => &[
                         (Retry, t!("editor-retry")),
                         (OpenWithDefaultApp, t!("common-open-with-default-app")),
-                    ]
-                } else {
-                    &[(ShowSource, t!("editor-show-source"))]
+                    ],
+                    None => &[(ShowSource, t!("editor-show-source"))],
                 };
                 draw_placeholder(app, frame, message, actions);
             }
@@ -281,8 +324,12 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
         hex::draw_hex(app, frame, index);
         return None;
     }
-    // 文件仍在读取（仅读取耗时较长时执行到此处）：提示正在读取的文件名和读了多少。
+    // 先显示已索引的开头。保持标签待载入，不让选区、查找和编辑命令把它当成全文。
     if app.editor.documents[index].is_pending() {
+        if draw_reading_lines(app, frame, index) {
+            app.drew_reading_lines(app.editor.documents[index].id);
+            return None;
+        }
         let name = app.editor.documents[index].name().into_owned();
         match app.reading_bar(app.editor.documents[index].id) {
             Some(fraction) => draw_reading(app, frame, &name, fraction),
@@ -298,16 +345,32 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
                 (OpenAsText, t!("editor-open-anyway")),
                 (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 (Reveal, system::reveal_label()),
+                (SearchMarketplace, t!("editor-search-marketplace")),
             ],
+            Unsupported::TooLarge(_)
+                if app.editor.documents[index]
+                    .path
+                    .as_deref()
+                    .is_some_and(winc_backend::is_remote) =>
+            {
+                &[
+                    (BrowseText, t!("hex-page-open")),
+                    (ShowHex, t!("editor-browse-hex")),
+                    (OpenWithDefaultApp, t!("common-open-with-default-app")),
+                    (Reveal, system::reveal_label()),
+                ]
+            }
             Unsupported::TooLarge(_) => &[
-                (ShowHex, t!("editor-show-hex")),
+                (ShowHex, t!("editor-browse-hex")),
                 (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 (Reveal, system::reveal_label()),
             ],
             Unsupported::Unreadable(_)
             | Unsupported::Image
             | Unsupported::Workbook
+            | Unsupported::Sqlite
             | Unsupported::Docx
+            | Unsupported::Pptx
             | Unsupported::Epub
             | Unsupported::Pdf => &[
                 (Retry, t!("editor-retry")),

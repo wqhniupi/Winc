@@ -7,6 +7,7 @@ use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 use winit::event_loop::ActiveEventLoop;
 
 use crate::app::App;
+use crate::app::terminal::RESIZE_SETTLE;
 
 /// 窗口内容区的默认宽度（逻辑像素）。
 pub(super) const DEFAULT_WIDTH: f64 = 1280.0;
@@ -52,6 +53,15 @@ pub(super) struct Screen {
     pub work: Option<(f64, f64)>,
 }
 
+/// 窗口物理坐标换算到显示器物理坐标的倍率。macOS 分别按窗口和显示器的缩放比例换算。
+fn screen_ratio(screen: &Screen, scale: f64) -> f64 {
+    if cfg!(target_os = "macos") {
+        screen.scale / scale
+    } else {
+        1.0
+    }
+}
+
 /// 校验之后的窗口大小和位置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Placement {
@@ -81,10 +91,12 @@ fn place_with(
     default: impl FnOnce(Option<&Screen>) -> (f64, f64),
     screens: &[Screen],
 ) -> Placement {
-    let margin = VISIBLE_MARGIN * frame.scale;
-    let right = |x: f64| x + frame.width * frame.scale;
     let reachable = |screen: &&Screen, (x, y): (f64, f64)| {
-        let overlap = right(x).min(screen.x + screen.width) - x.max(screen.x);
+        let ratio = screen_ratio(screen, frame.scale);
+        let (x, y) = (x * ratio, y * ratio);
+        let margin = VISIBLE_MARGIN * frame.scale * ratio;
+        let right = x + frame.width * frame.scale * ratio;
+        let overlap = right.min(screen.x + screen.width) - x.max(screen.x);
         overlap >= margin && y >= screen.y && y <= screen.y + screen.height - margin
     };
     let found = frame
@@ -122,10 +134,18 @@ pub(super) fn place_settings(
         let (px, py) = parent.position;
         let (pw, ph) = parent.size;
         let (cx, cy) = (px + pw / 2.0, py + ph / 2.0);
+        let centre = |s: &Screen| {
+            let ratio = screen_ratio(s, parent.scale);
+            (cx * ratio, cy * ratio)
+        };
         let screen = screens
             .iter()
-            .find(|s| cx >= s.x && cx < s.x + s.width && cy >= s.y && cy < s.y + s.height)
+            .find(|s| {
+                let (x, y) = centre(s);
+                x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height
+            })
             .or_else(|| primary(screens));
+        let (cx, cy) = screen.map_or((cx, cy), centre);
         let fitted = fit(default.0, default.1, min, None, screen);
         let s_scale = screen.map_or(parent.scale, |s| s.scale);
         let (w_px, h_px) = (fitted.width * s_scale, fitted.height * s_scale);
@@ -141,6 +161,7 @@ pub(super) fn place_settings(
             height: fitted.height,
             scale: s_scale,
             maximized: false,
+            fullscreen: false,
         };
         return (
             Some(frame),
@@ -288,8 +309,16 @@ fn work_size(monitor: &winit::monitor::MonitorHandle) -> Option<(f64, f64)> {
     }
 }
 
-/// 当前连接的显示器。
+/// 当前连接的显示器。Wayland 上返回空列表：那里只能得到物理像素的大小和向上取整的缩放比例，
+/// 换算不出逻辑大小，过大的窗口由合成器限制。
 pub(super) fn screens(event_loop: &ActiveEventLoop) -> Vec<Screen> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use winit::platform::wayland::ActiveEventLoopExtWayland;
+        if event_loop.is_wayland() {
+            return Vec::new();
+        }
+    }
     event_loop
         .available_monitors()
         .map(|monitor| {
@@ -343,6 +372,27 @@ impl App {
         None
     }
 
+    /// 窗口逻辑宽度在 `now` 从 `prev_w` 变为 `next_w`：超过 `LIVE_WRAP_CHARS` 的文件延后到宽度
+    /// 稳定满 [`RESIZE_SETTLE`] 之后再自动换行。
+    pub(in crate::app) fn note_window_resize(&mut self, prev_w: f32, next_w: f32, now: Instant) {
+        if prev_w > 0.0 && (next_w - prev_w).abs() > 0.5 {
+            self.window.resize_due = Some(now + RESIZE_SETTLE);
+        }
+    }
+
+    /// 到达窗口拖动防抖截止时刻后解除延后并按最终宽度重排；返回下一次唤醒时刻。
+    pub(in crate::app) fn window_resize_tick(&mut self, now: Instant) -> Option<Instant> {
+        let due = self.window.resize_due?;
+        if now < due {
+            return Some(due);
+        }
+        self.window.resize_due = None;
+        self.relayout();
+        self.clamp_scroll();
+        self.request_redraw();
+        None
+    }
+
     /// 记录窗口当前的大小和位置；窗口最大化、全屏或最小化时不记录，还原后恢复到记录的大小。
     ///
     /// 盖满所在显示器可用区域的大小（见 [`covers`]）和小于最小尺寸的大小不记录，保留此前记录的
@@ -375,6 +425,7 @@ impl App {
             height: size.height,
             scale,
             maximized: false,
+            fullscreen: false,
         });
     }
 
@@ -394,22 +445,25 @@ impl App {
         }
     }
 
-    /// 窗口从最小化还原后内容区小于最小尺寸时，恢复到记录的大小（见 [`restored_size`]）。
+    /// 窗口从最小化还原后内容区小于最小尺寸时，恢复到记录的大小（见 [`restored_size`]），返回是否
+    /// 请求了新的大小。
     ///
     /// winit 不将 `WM_WINDOWPOSCHANGING` 交给系统的默认处理，最小尺寸只限制拖动边框，不限制程序
     /// 设定的大小。
     #[cfg(windows)]
-    pub(super) fn ensure_restored_size(&self) {
+    pub(super) fn ensure_restored_size(&self) -> bool {
         let Some(window) = &self.window.handle else {
-            return;
+            return false;
         };
         if window.is_maximized() || window.fullscreen().is_some() {
-            return;
+            return false;
         }
         let frame = self.window.frame.as_ref();
-        if let Some(size) = restored_size(window.inner_size(), window.scale_factor(), frame) {
-            let _ = window.request_inner_size(size);
-        }
+        let Some(size) = restored_size(window.inner_size(), window.scale_factor(), frame) else {
+            return false;
+        };
+        let _ = window.request_inner_size(size);
+        true
     }
 
     /// 计算窗口此刻的大小、位置和最大化状态（不触发延迟记录）；不记录窗口位置或窗口隐藏时为 `None`。
@@ -419,6 +473,7 @@ impl App {
         }
         let window = self.window.handle.as_ref()?;
         let maximized = window.is_maximized();
+        let fullscreen = window.fullscreen().is_some();
         // 全屏期间关闭窗口时，仍保存临时还原前的最大化状态。
         #[cfg(windows)]
         let effective_maximized = maximized || self.window.fullscreen_was_maximized;
@@ -426,13 +481,14 @@ impl App {
         let effective_maximized = maximized;
         let frame = match self.window.frame {
             Some(frame) => frame,
-            // 窗口初始即为最大化且尚未记录正常大小时，仍需保存最大化状态。
-            None if effective_maximized => WindowFrame {
+            // 窗口初始即为最大化或全屏且尚未记录正常大小时，仍需保存状态。
+            None if effective_maximized || fullscreen => WindowFrame {
                 position: None,
                 width: DEFAULT_WIDTH,
                 height: DEFAULT_HEIGHT,
                 scale: window.scale_factor(),
-                maximized: true,
+                maximized: effective_maximized,
+                fullscreen,
             },
             None => return None,
         };
@@ -448,6 +504,7 @@ impl App {
         };
         Some(WindowFrame {
             maximized: effective_maximized,
+            fullscreen,
             ..frame
         })
     }

@@ -478,7 +478,7 @@ impl Rows {
                 {
                     self.starts[row - first + offset] |= QUOTED;
                 }
-                let start = span.start.max(line.bytes.start);
+                let start = span.start.max(line.bytes.start).max(cursor);
                 let end = span.end.min(line.bytes.end);
                 if line.color && start < end && (kind.is_some() || flags != 0) {
                     let width = if ascii {
@@ -877,6 +877,24 @@ impl Cache {
     ) -> Option<&'static Language> {
         let state = self.rows(line)?.checkpoint(line)?;
         Some(state.conversion.comment_language(host))
+    }
+
+    /// 第 `line` 行行首是否已知位于 JSX 标签之间的文字中。
+    ///
+    /// 嵌在表达式中的标签没有续扫状态，此时看行首的缩进：标签之间的文字是唯一不着色又不参与
+    /// 括号配对的范围。
+    pub(crate) fn in_jsx_text(&self, line: usize) -> bool {
+        let Some(rows) = self.rows(line) else {
+            return false;
+        };
+        match rows.checkpoint(line) {
+            Some(state) => state.conversion.in_jsx_text(),
+            None => (rows.row(line).and_then(|(_, row)| row.first())).is_some_and(|span| {
+                span.start == 0
+                    && span.kind == TokenKind::Text
+                    && span.flags == limn_tokens::NO_BRACKETS
+            }),
+        }
     }
 
     /// 补齐所需的行。字节偏移以该段代码起点为基准。

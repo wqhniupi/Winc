@@ -9,7 +9,7 @@ use winc_i18n::t;
 use super::*;
 
 use crate::app::scroll::set_scroll_line;
-use crate::layout::hit;
+use winc_layout::hit;
 
 /// 返回行号栏中绘制折叠箭头的区域：行号右边、文字左边的空白，宽度为 `GUTTER_PADDING`。
 pub(crate) fn fold_column(gutter: Rect) -> Rect {
@@ -183,7 +183,6 @@ impl App {
     ///
     /// 该行在折叠块内时先展开。`only_if_off` 为 `true` 时，行已经可见则不滚动。
     pub(in crate::app) fn scroll_to_line(&mut self, line: usize, at: f32, only_if_off: bool) {
-        let visible = self.visible_lines() as f64;
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
@@ -191,12 +190,19 @@ impl App {
             doc.text()
                 .line_start(line.min(doc.text().line_count().saturating_sub(1))),
         );
-        let row = doc.row_of(line) as f64;
-        if only_if_off && row >= doc.scroll_line && row < doc.scroll_line + visible - 1.0 {
-            return;
-        }
+        let row = doc.row_of(line);
+        self.scroll_to_row(row, at, only_if_off);
+    }
+
+    /// 按显示行定位，包含自动换行后的各段及编辑建议的虚拟行。
+    pub(in crate::app) fn scroll_to_row(&mut self, row: usize, at: f32, only_if_off: bool) {
+        let visible = self.visible_lines() as f64;
+        let row = row as f64;
         let max = self.max_scroll_line();
         if let Some(doc) = self.editor.active_mut() {
+            if only_if_off && row >= doc.scroll_line && row < doc.scroll_line + visible - 1.0 {
+                return;
+            }
             let before = doc.scroll_line;
             set_scroll_line(doc, (row - visible * f64::from(at)).clamp(0.0, max));
             self.glide_scroll(before);
