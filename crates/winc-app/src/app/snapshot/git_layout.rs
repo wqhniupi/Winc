@@ -72,7 +72,7 @@ fn holding_alt_keeps_the_commit_and_push_action_at_the_width_boundary() {
         ..Status::default()
     });
     app.config.git_generate_commit_message = Some(true);
-    app.layout.sidebar.w = 270.0;
+    app.layout.sidebar.w = 270.0 + app.layout.project_rail.w;
     let mut labels = CommitLabels {
         button: 80.0,
         push: 70.0,

@@ -31,6 +31,8 @@ fn diff_semantic_highlighting_applies_only_to_synced_editable_side() {
     use winc_editor::diff_view::{DiffSide, DiffView, LEFT, RIGHT};
 
     let (mut app, dir, trace) = ready("lsp-diff-semantic");
+    // 隐藏侧栏，避免项目图标条使侧栏加宽后差异右栏首行被右上角 LSP 通知卡片遮挡。
+    app.set_sidebar(false);
     let file = dir.join("short.rs");
     let source_doc = app.editor.active().unwrap();
     let source_id = source_doc.id;

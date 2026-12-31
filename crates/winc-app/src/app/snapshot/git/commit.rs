@@ -233,8 +233,8 @@ fn commit_filter_floating_respects_folding_and_keeps_groups() {
 
     // 1. 「更改」和「未跟踪的文件」两个原有分组标题都必须保留；「更改」匹配 0 个文件。
     let rows = app.commit_rows();
-    assert!(rows.iter().any(|r| *r == CommitRow::Group(CommitGroup::Changes)));
-    assert!(rows.iter().any(|r| *r == CommitRow::Group(CommitGroup::Untracked)));
+    assert!(rows.contains(&CommitRow::Group(CommitGroup::Changes)));
+    assert!(rows.contains(&CommitRow::Group(CommitGroup::Untracked)));
     assert_eq!(rows.group(CommitGroup::Changes).len(), 0);
     assert_eq!(rows.group(CommitGroup::Untracked).len(), 1);
 
@@ -262,7 +262,11 @@ fn commit_filter_floating_respects_folding_and_keeps_groups() {
 
     app.press_commit(CommitTarget::Group(CommitGroup::Untracked));
     app.git.commit.motion = None;
-    assert!(!app.commit_rows().iter().any(|r| matches!(r, CommitRow::File { .. })));
+    assert!(
+        !app.commit_rows()
+            .iter()
+            .any(|r| matches!(r, CommitRow::File { .. }))
+    );
 
     // 4. 输入关键字后操作列表 / 失焦：不收起悬浮框，且保留筛选。
     app.set_focus(Focus::CommitList);
@@ -288,8 +292,8 @@ fn commit_filter_floating_respects_folding_and_keeps_groups() {
     paint(&mut app);
     // 两个组都没有匹配时，两个组标题仍保留且计数均为 0。
     let empty_rows = app.commit_rows();
-    assert!(empty_rows.iter().any(|r| *r == CommitRow::Group(CommitGroup::Changes)));
-    assert!(empty_rows.iter().any(|r| *r == CommitRow::Group(CommitGroup::Untracked)));
+    assert!(empty_rows.contains(&CommitRow::Group(CommitGroup::Changes)));
+    assert!(empty_rows.contains(&CommitRow::Group(CommitGroup::Untracked)));
     assert_eq!(empty_rows.group(CommitGroup::Changes).len(), 0);
     assert_eq!(empty_rows.group(CommitGroup::Untracked).len(), 0);
 
@@ -307,8 +311,8 @@ fn commit_filter_floating_respects_folding_and_keeps_groups() {
         true
     });
     let staging_rows = app.commit_rows();
-    assert!(staging_rows.iter().any(|r| *r == CommitRow::Group(CommitGroup::Staged)));
-    assert!(staging_rows.iter().any(|r| *r == CommitRow::Group(CommitGroup::Changes)));
+    assert!(staging_rows.contains(&CommitRow::Group(CommitGroup::Staged)));
+    assert!(staging_rows.contains(&CommitRow::Group(CommitGroup::Changes)));
     assert_eq!(staging_rows.group(CommitGroup::Staged).len(), 0);
     assert_eq!(staging_rows.group(CommitGroup::Changes).len(), 0);
 

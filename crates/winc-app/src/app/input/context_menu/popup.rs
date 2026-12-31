@@ -100,9 +100,10 @@ impl PopupRow {
     /// 是否可以悬停和选中；分隔线、标题行和不可用的命令返回 `false`。
     pub(crate) fn selectable(&self) -> bool {
         match self {
-            PopupRow::Separator | PopupRow::Header(_) | PopupRow::Query(_) | PopupRow::Section(_) => {
-                false
-            }
+            PopupRow::Separator
+            | PopupRow::Header(_)
+            | PopupRow::Query(_)
+            | PopupRow::Section(_) => false,
             PopupRow::Item { enabled, .. } => *enabled,
             PopupRow::Grid(cells) => !cells.is_empty(),
             PopupRow::Submenu { .. } | PopupRow::Entry { .. } => true,
